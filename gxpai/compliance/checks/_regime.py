@@ -239,17 +239,55 @@ def is_airlock(name: str | None, words=AIRLOCK_WORDS,
           ADJ-005  에어락이 아니라며 인터락 검사에서 빼 **진짜 위반을 놓침**
 
       → 한국어는 **마지막 명사가 머리말**이다. `캡슐충전실 전실` 의 머리말은 '전실'이고,
-        `무균 충전실` 의 머리말은 '충전실'이다. **머리말로 가른다.**
+        `무균 충전실` 의 머리말은 '충전실'이다.
+
+    ## 머리말(끝소리)로 가르는 것으로는 부족했다 (2026-07-30)
+
+    `무균충전실 LAF` 가 **에어락으로 찍혔다.** 끝이 'LAF' 라서 부정 낱말('충전실')이
+    끝소리 검사에 안 걸리고, 그 다음 '전실' 부분문자열이 통과한 것이다.
+
+        무균충전실LAF   endswith('충전실') = False  ->  부정 못 함
+                       '전실' in h        = True   ->  에어락 (**틀렸다**)
+
+    실제 도면에 `무균충전실 LAF`, `충전실 A`, `타정1실 전실` 같은 이름이 그대로 있다.
+    꼬리에 뭐가 하나만 붙어도 부정이 무력해지니, **무균 시설의 충전실이 통째로
+    검사에서 빠진다.** 리허설에서 PRES-002 는 그 방의 A↔C 급변을 잡았는데
+    ADJ-001 은 못 잡아서 드러났다 - **다른 축이 반증한 것이다.**
+
+    → 끝소리가 아니라 **출현 위치**로 가른다. 낱말이 나온 자리마다,
+      그 자리가 부정 낱말 안에 삼켜졌는지 본다. **한 자리라도 안 삼켜졌으면**
+      진짜 에어락이다.
+
+          무균충전실LAF   '전실' 한 자리, 앞이 '충' -> 삼켜짐        -> 에어락 아님
+          캡슐충전실전실   두 자리, 뒤쪽은 안 삼켜짐                 -> 에어락
+          무균전실        한 자리, 앞이 '균' -> 안 삼켜짐            -> 에어락
     """
     if not name:
         return False
     h = head_form(name)                   # 괄호, 숫자, 공백 제거 + 대문자
     if not h:
         return False
-    # 부정: **머리말이** 충전실, 변전실 …이면 에어락이 아니다
-    if any(h.endswith(w.upper()) for w in not_words):
+    negs = [w.upper() for w in not_words]
+    return any(_occurs_unabsorbed(h, w.replace(" ", "").upper(), negs)
+               for w in words)
+
+
+def _occurs_unabsorbed(h: str, word: str, negs: list[str]) -> bool:
+    """`word` 가 `h` 에 나오되, **부정 낱말에 삼켜지지 않은 자리가 있는가.**
+
+    `충전실` 이 `전실` 을 품는 것처럼, 부정 낱말이 대상 낱말을 끝에 품을 때만
+    삼킴이 성립한다. 그래서 `nw.endswith(word)` 인 부정 낱말만 본다.
+    """
+    if not word:
         return False
-    return any(w.replace(" ", "").upper() in h for w in words)
+    eaters = [nw for nw in negs if nw.endswith(word) and nw != word]
+    i = h.find(word)
+    while i >= 0:
+        end = i + len(word)
+        if not any(h[end - len(nw):end] == nw for nw in eaters if end >= len(nw)):
+            return True                   # 삼켜지지 않은 자리가 있다
+        i = h.find(word, i + 1)
+    return False
 
 
 def extend_from_profile(profile: dict) -> None:

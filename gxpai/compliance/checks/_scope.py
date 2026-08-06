@@ -43,20 +43,53 @@
 from __future__ import annotations
 
 # 제형 코드
-STERILE = "sterile"      # 무균 (별표1)
-FINISHED = "finished"    # 완제 (별표17)  내용고형제, 액제, 연고
-API = "api"              # 원료 (별표15)
+#
+# 의약품 (약사법 계열)
+STERILE = "sterile"      # 무균 (고시 별표1)
+FINISHED = "finished"    # 완제 (고시 별표17)  내용고형제, 액제, 연고
+API = "api"              # 원료 (고시 별표15)
+#
+# 의약품이 아닌 것. **법이 통째로 다르다.** (2026-07-24 추가)
+#   발주처가 준 도면 15세트가 의약품만이 아니었다. 별표17을 의료기기에 들이대면
+#   **없는 의무를 만들어낸다.** 우리가 가장 경계하는 잘못이다.
+#   각 법의 원문을 직접 읽고 정리했다: 법규/조문근거_색인.md I절
+HEALTH_FOOD = "health_food"        # 건강기능식품법 시행규칙 별표1
+FOOD = "food"                      # 식품위생법 시행규칙 별표14 (HACCP 포함)
+COSMETIC = "cosmetic"              # 우수화장품 CGMP 고시. ★자율 인증이지 강제가 아니다
+MEDICAL_DEVICE = "medical_device"  # 의료기기법 시행규칙 별표2. ★판정할 조문이 거의 없다
+NON_GMP = "non_gmp"                # 관공서 등. GMP 대상이 아니다
+
 ANY = "any"              # 제형 무관 (안전에 관한 규칙 별표1, 자사 기준)
 
 # 시설의 product_type 문자열 → 제형 코드
+#
+# 순서가 중요하다. 앞에서부터 부분일치로 찾으므로 **더 구체적인 것을 앞에** 둔다.
+# 예: '주사제,필러' 는 '주사'(무균)로 잡혀야 하고 '필러'로 잡히면 안 된다.
 _PRODUCT = {
+    # 의약품 - 무균
     "무균": STERILE, "주사": STERILE, "점안": STERILE, "수액": STERILE,
     "sterile": STERILE, "injectable": STERILE,
+    # 의약품 - 완제
     "내용고형제": FINISHED, "고형제": FINISHED, "정제": FINISHED, "캡슐": FINISHED,
     "액제": FINISHED, "연고": FINISHED, "크림": FINISHED, "외용": FINISHED,
     "완제": FINISHED, "osd": FINISHED, "finished": FINISHED,
+    # 의약품 - 원료
     "원료": API, "api": API,
+    # 의약품이 아닌 것
+    "건강기능식품": HEALTH_FOOD, "건기식": HEALTH_FOOD, "건기능": HEALTH_FOOD,
+    "health_food": HEALTH_FOOD,
+    "haccp": FOOD, "식품": FOOD, "food": FOOD,
+    "화장품": COSMETIC, "cosmetic": COSMETIC,
+    "의료기기": MEDICAL_DEVICE, "필러": MEDICAL_DEVICE,
+    "medical_device": MEDICAL_DEVICE,
+    "관공서": NON_GMP, "청사": NON_GMP, "사무소": NON_GMP,
 }
+
+# 이 제형은 **도면으로 판정할 조문이 없다.** 추출과 시각화만 한다.
+#   의료기기: 시행규칙 별표2 시설기준이 4줄뿐이다. 청정등급도 차압도 없다.
+#             GMP 고시는 ISO 13485 국내판이라 문서, 절차 중심이다.
+#   관공서:   GMP 대상이 아니다.
+NO_RULES = (MEDICAL_DEVICE, NON_GMP)
 
 
 def product_scope(product_type: str | None) -> str | None:

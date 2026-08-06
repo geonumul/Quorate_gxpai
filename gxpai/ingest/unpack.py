@@ -13,6 +13,12 @@ from pathlib import Path
 
 # 파일명 키워드 → 도면 종류 (한/영 모두 인식; 구체적 키워드를 앞에 둔다)
 _KIND_KEYWORDS = [
+    # '청정도' 를 **차압보다 먼저** 본다. 주사제 M2 청정도 파일에는 차압값도 있지만
+    # 주 내용이 청정도 분류표(등급, ACH, 실간차압)라 cleanliness 로 잡아야 한다.
+    # 여기서 pressure 로 새면 등급표와 자사 ACH 를 통째로 놓친다.
+    ("청정도", "cleanliness"),
+    ("청정구획", "cleanliness"),
+    ("CLEANLINESS", "cleanliness"),
     ("PRESSURIZATION", "pressure"),
     ("차압", "pressure"),
     ("PRESSURE", "pressure"),

@@ -175,3 +175,78 @@ def test_adj001_gate_blocks_run(monkeypatch):
     monkeypatch.setattr(adj_001, "load_adjacency", lambda *a: calls.__setitem__("n", 1) or [])
     out = adj_001.run(cur=None, run_id="x", facility_id="f", rule={"id": "ADJ-001"})
     assert out == [] and calls["n"] == 0
+
+
+# ─────────────────────────────────────────────────────────────────────
+# 2026-07-31. **발주처 IOQ 차압 검증 서식은 `이상`(하한)이다.**
+#
+# 도면 레이어의 `Air Flow 15Pa` 는 목표값이라 `|실측 - 값| <= 허용오차` 로 본다.
+# IOQ 표의 `허용기준(Pa)이상` 을 같은 칸에 담으면 `6Pa 이상` 구간이
+# 실제 20Pa 일 때 "설정값 불일치" 로 찍힌다 - 거짓 위반이다.
+# ─────────────────────────────────────────────────────────────────────
+
+def _pres_rooms(pa_a, pa_b):
+    from gxpai.compliance.checks._model import RoomView
+    return [RoomView(room_no="A", name="충전실", grade="C", pressure_pa=pa_a,
+                     regime="protect"),
+            RoomView(room_no="B", name="복도-2", grade="C", pressure_pa=pa_b,
+                     regime="protect")]
+
+
+def _rel(pa, kind, source="ioq"):
+    from gxpai.compliance.checks._model import PressureRel
+    return PressureRel(room_high_no="A", room_low_no="B", setpoint_pa=pa,
+                       setpoint_kind=kind, source=source)
+
+
+def test_하한은_넘어도_위반이_아니다():
+    from gxpai.compliance.checks import pres_002
+    from gxpai.compliance.checks._model import AdjPair
+    adj = [AdjPair(a="A", b="B")]
+    cfg = {"setpoint_tolerance_pa": 5}
+    # Δ20Pa 인데 하한은 6Pa. **넘는 것은 위반이 아니다**
+    v = pres_002.evaluate(adj, _pres_rooms(30.0, 10.0), cfg, [_rel(6.0, "min")])
+    assert v == []
+
+
+def test_같은_값이라도_목표값이면_불일치로_잡는다():
+    """**같은 6Pa 인데 판정이 뒤집힌다.** 이게 칸을 나눈 이유다."""
+    from gxpai.compliance.checks import pres_002
+    from gxpai.compliance.checks._model import AdjPair
+    adj = [AdjPair(a="A", b="B")]
+    cfg = {"setpoint_tolerance_pa": 5}
+    v = pres_002.evaluate(adj, _pres_rooms(30.0, 10.0), cfg, [_rel(6.0, "target")])
+    assert len(v) == 1 and "설정값 불일치" in v[0]["message"]
+
+
+def test_하한에_미달하면_잡는다():
+    from gxpai.compliance.checks import pres_002
+    from gxpai.compliance.checks._model import AdjPair
+    adj = [AdjPair(a="A", b="B")]
+    cfg = {"setpoint_tolerance_pa": 5}
+    # Δ3Pa 인데 하한 6Pa -> 미달
+    v = pres_002.evaluate(adj, _pres_rooms(13.0, 10.0), cfg, [_rel(6.0, "min")])
+    assert len(v) == 1
+    assert "차압 하한 미달" in v[0]["message"]
+    assert v[0]["evidence"]["하한_pa"] == 6.0
+    assert v[0]["evidence"]["출처"] == "ioq"
+
+
+def test_kind_가_없으면_예전처럼_목표값으로_본다():
+    """기존 도면 데이터는 `setpoint_kind` 가 NULL 이다. 동작이 바뀌면 안 된다."""
+    from gxpai.compliance.checks import pres_002
+    from gxpai.compliance.checks._model import AdjPair
+    adj = [AdjPair(a="A", b="B")]
+    cfg = {"setpoint_tolerance_pa": 5}
+    v = pres_002.evaluate(adj, _pres_rooms(30.0, 10.0), cfg, [_rel(6.0, None)])
+    assert len(v) == 1 and "설정값 불일치" in v[0]["message"]
+
+
+def test_하한이_목표값보다_먼저다():
+    """둘 다 있으면 발주처가 직접 준 하한이 이긴다. 도면 레이어보다 강하다."""
+    from gxpai.compliance.checks import pres_002
+    from gxpai.compliance.checks._model import AdjPair
+    adj = [AdjPair(a="A", b="B")]
+    cfg = {"setpoint_tolerance_pa": 5}
+    rels = [_rel(6.0, "min"), _rel(15.0, "target", source="drawing")]
+    assert pres_002.evaluate(adj, _pres_rooms(30.0, 10.0), cfg, rels) == []

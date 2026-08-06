@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.vite/
+tmp/
+
+# 발주처가 준 상용 폰트. 라이선스 확인 전까지 커밋하지 않는다.
+public/fonts/*.ttf
+*.tsbuildinfo

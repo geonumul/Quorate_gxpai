@@ -32,11 +32,28 @@ CAD 평면도는 **문 자리에 벽을 그리지 않는다.** 벽에 구멍이 
 → 이미 만들어 둔 **벽 격자**에서 각 끝점 주변에 벽이 있는지 세어 보고 고른다.
    틀리면 벽 격자가 알려준다. **자기검증이 되는 방법이다.**
 
+## 호가 없는 문 - 블록으로 잡는다 (2026-07-24 추가)
+
+여기까지가 예전 한계였다. *"호가 아예 없는 문 블록은 손대지 않는다."*
+
+주사제 도면에서 그 한계가 드러났다. 문이 **블록으로만** 그려져 있다.
+
+    판넬문 1000  380개    큐비클DOOR 100개    핸드도어 80개
+    door_6 110개         점검문 800 30개     장애인화장실자동문 10개
+
+**자동문, 미닫이문은 스윙 호가 없다.** 호로만 찾으면 원리적으로 못 잡는다.
+그리고 이름에 폭까지 들어 있다(판넬문 **1000**, 점검문 **800**).
+
+블록 안 기하의 **가장 먼 두 점**을 이으면 문틀을 가로지르는 선이 된다.
+문 블록은 폭이 길고 두께가 얇은 직사각형이라 그 대각선이 곧 개구부 방향이다.
+
+**자기검증은 그대로다.** 두 끝이 벽에 안 닿으면 **안 그린다.**
+문이 아닌 블록(문서보관실 같은 이름)이 걸려도 벽에 안 닿으니 저절로 걸러진다.
+
 ## 한계 (정직하게)
 - 미닫이문(`SD(W-1050)` = Sliding Door, 8개)은 호가 문짝의 궤적이 아니다.
   같은 규칙을 적용하면 엉뚱한 선을 그을 수 있다 → **양쪽 끝점 다 벽에서 멀면 그린다**
   대신 **아무것도 그리지 않는다**. 조용히 틀린 것보다 안 막는 게 낫다(그 방은 실패로 남는다).
-- 호가 아예 없는 문 블록(`SD 양개도어`)은 손대지 않는다.
 - 막은 결과는 반드시 방 개수로 확인한다. **좋아지지 않으면 쓰지 않는다.**
 """
 from __future__ import annotations
@@ -62,7 +79,12 @@ def iter_door_arcs(doc, door_layers: list[str], max_depth: int = 4):
     """
     from ezdxf.math import Matrix44
 
-    want = {lay.lower() for lay in door_layers}
+    # `*하니컴패널` 처럼 `*` 로 시작하고 뒤가 더 있으면 접미사 매칭이다(층별 XREF 대응).
+    #   boundaries._iter_wall_segments 와 같은 규칙. 08_의료기기_C 문 레이어가
+    #   'A-지상2층 평면도$0$DOOR' 처럼 층 접두가 붙어 접미사 하나로 층 전체를 잡는다.
+    want = {lay.lower() for lay in door_layers if not lay.startswith("*")}
+    suffixes = tuple(lay.lower()[1:] for lay in door_layers
+                     if len(lay) > 1 and lay.startswith("*"))
 
     def walk(container, mat, parent_layer, depth):
         for e in container:
@@ -85,7 +107,8 @@ def iter_door_arcs(doc, door_layers: list[str], max_depth: int = 4):
             lay = e.dxf.layer
             if lay == "0" and parent_layer:
                 lay = parent_layer
-            if lay.lower() not in want:
+            ll = lay.lower()
+            if ll not in want and not (suffixes and ll.endswith(suffixes)):
                 continue
 
             c, r = e.dxf.center, e.dxf.radius
@@ -118,6 +141,129 @@ def iter_door_arcs(doc, door_layers: list[str], max_depth: int = 4):
     yield from walk(doc.modelspace(), None, None, 0)
 
 
+# 문 블록 이름으로 볼 낱말. 프로파일 `boundaries.door_block_regex` 로 덮어쓸 수 있다.
+#   '문서', '주문' 처럼 '문' 이 든 다른 낱말을 걸러야 한다.
+DOOR_NAME_RE = r"(door|도어|(?<!문)문\s*\d|판넬문|점검문|방열문|자동문|방화문|양개|편개)"
+_NOT_DOOR_RE = r"(문서|주문|부문|전문|방문객)"
+
+# 문 블록의 개구부로 인정할 폭(mm). 이 밖이면 문이 아니다.
+_BLOCK_SPAN_MIN, _BLOCK_SPAN_MAX = 500.0, 3000.0
+
+
+def iter_door_block_spans(doc, door_layers: list[str], name_re: str | None = None,
+                          max_depth: int = 4):
+    """문 **블록**에서 개구부를 가로지르는 선분을 뽑는다. (p0, p1) 세계좌표.
+
+    호(ARC)가 든 블록은 건너뛴다 - 그건 `iter_door_arcs` 가 더 정확하게 처리한다.
+    여기서 잡는 것은 **자동문, 미닫이문처럼 스윙 호가 없는 문**이다.
+
+    레이어로 거르지 않는다. 문 블록이 벽 레이어에 얹혀 있는 도면이 있어서
+    레이어로 거르면 통째로 놓친다. 대신 **이름과 크기**로 거른다.
+    """
+    import re as _re
+
+    from ..ingest.blockwalk import walk as _walk, world_point
+
+    ok = _re.compile(name_re or DOOR_NAME_RE, _re.I)
+    no = _re.compile(_NOT_DOOR_RE)
+
+    for e, mat, _lay in _walk(doc, max_depth=max_depth, yield_inserts=True):
+        if e.dxftype() != "INSERT":
+            continue
+        nm = str(e.dxf.name).split("$")[-1]
+        if not ok.search(nm) or no.search(nm):
+            continue
+        blk = doc.blocks.get(e.dxf.name)
+        if blk is None:
+            continue
+        m = e.matrix44()
+        if mat is not None:
+            m = m @ mat
+
+        pts: list[tuple[float, float]] = []
+        has_arc = False
+        for c in blk:
+            t = c.dxftype()
+            if t == "ARC":
+                has_arc = True
+                break
+            if t == "LINE":
+                for q in (c.dxf.start, c.dxf.end):
+                    pts.append(world_point(q, m))
+            elif t == "LWPOLYLINE":
+                for q in c.get_points():
+                    pts.append(world_point(type("P", (), {"x": q[0], "y": q[1]})(), m))
+        if has_arc or len(pts) < 2:
+            continue
+
+        # 가장 먼 두 점 = 개구부를 가로지르는 방향.
+        # 문 블록은 폭이 길고 두께가 얇아 대각선이 곧 폭에 가깝다.
+        best = None
+        bd = 0.0
+        for i in range(len(pts)):
+            for j in range(i + 1, len(pts)):
+                d = math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1])
+                if d > bd:
+                    bd, best = d, (pts[i], pts[j])
+        if best is None or not (_BLOCK_SPAN_MIN <= bd <= _BLOCK_SPAN_MAX):
+            continue
+        yield best
+
+
+def iter_door_leaf_lines(doc, door_layers, leaf_min: float, leaf_max: float,
+                         max_depth: int = 4):
+    """문 레이어의 **문짝 선**을 뽑는다(스윙 호도 문 블록도 없는 도면용). (p0, p1) 세계좌표.
+
+    11_HACCP 은 문을 스윙 호가 아니라 **문짝 선**(~900mm LINE, ~944mm LWPOLYLINE)으로만
+    그린다. 문 블록도 없다(0개). 그래서 iter_door_arcs, iter_door_block_spans 가 둘 다
+    비어 door 인접이 0 이었다.
+
+    문짝 선 하나는 **열린 문짝**이다. 한 끝(경첩)은 벽(문설주)에 닿고, 다른 끝은
+    방 안 허공에 떠 있다. 이 함수는 문짝 선 자체를 돌려주고, **개구부 방향은
+    door_barriers 가 벽 격자에게 물어 정한다**(각도로 추측하지 않는다 - 회전/거울에 당한다).
+
+    길이로 거른다(leaf_min~leaf_max, 보통 700~1200mm). 문틀 짧은 선(300mm)이나
+    긴 선은 문짝이 아니다.
+    """
+    from ..ingest.blockwalk import walk as _walk, world_point
+
+    want = {lay.lower() for lay in door_layers if not lay.startswith("*")}
+    suffixes = tuple(lay.lower()[1:] for lay in door_layers
+                     if len(lay) > 1 and lay.startswith("*"))
+
+    def _match(lay):
+        ll = lay.lower()
+        return ll in want or (suffixes and ll.endswith(suffixes))
+
+    for e, mat, lay in _walk(doc, max_depth=max_depth):
+        if not _match(lay):
+            continue
+        t = e.dxftype()
+        pts: list[tuple[float, float]] = []
+        try:
+            if t == "LINE":
+                pts = [world_point(e.dxf.start, mat), world_point(e.dxf.end, mat)]
+            elif t == "LWPOLYLINE":
+                raw = [world_point(type("P", (), {"x": q[0], "y": q[1]})(), mat)
+                       for q in e.get_points("xy")]
+                # 폴리라인은 가장 먼 두 점(문짝의 폭 방향)을 쓴다
+                best, bd = None, 0.0
+                for i in range(len(raw)):
+                    for j in range(i + 1, len(raw)):
+                        d = math.hypot(raw[i][0] - raw[j][0], raw[i][1] - raw[j][1])
+                        if d > bd:
+                            bd, best = d, (raw[i], raw[j])
+                if best:
+                    pts = list(best)
+        except Exception:                       # noqa: BLE001
+            continue
+        if len(pts) != 2:
+            continue
+        L = math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1])
+        if leaf_min <= L <= leaf_max:
+            yield pts[0], pts[1]
+
+
 def _wall_near(walls: np.ndarray, x: int, y: int, probe: int = _PROBE) -> int:
     """격자 (x,y) 둘레 probe 칸 안의 벽 픽셀 수."""
     h, w = walls.shape
@@ -129,10 +275,16 @@ def _wall_near(walls: np.ndarray, x: int, y: int, probe: int = _PROBE) -> int:
 
 
 def door_barriers(doc, door_layers: list[str], walls: np.ndarray,
-                  minx: float, miny: float, cell: float) -> list[tuple[float, float, float, float]]:
+                  minx: float, miny: float, cell: float,
+                  block_name_re: str | None = None,
+                  leaf_mm: tuple[float, float] | None = None
+                  ) -> list[tuple[float, float, float, float]]:
     """문마다 **닫힌 위치** 선분을 하나씩 돌려준다(세계좌표 x0,y0,x1,y1).
 
     walls: 이미 벽만으로 만든 격자(1=벽). **이 격자에게 어느 쪽이 벽인지 물어본다.**
+
+    leaf_mm: (최소, 최대) 문짝 폭 범위. 주면 **문짝 선** 경로를 켠다(opt-in).
+      스윙 호도 문 블록도 없이 문짝 선으로만 그린 도면(11_HACCP)용.
     """
     out: list[tuple[float, float, float, float]] = []
 
@@ -164,4 +316,33 @@ def door_barriers(doc, door_layers: list[str], walls: np.ndarray,
 
         closed = p0 if h0 > h1 else p1
         out.append((c[0], c[1], closed[0], closed[1]))
+
+    # 호가 없는 문(자동문, 미닫이문)은 블록에서 잡는다.
+    # **양 끝이 다 벽에 닿을 때만** 그린다. 문이 아닌 블록이 걸려도 여기서 걸러진다.
+    for p0, p1 in iter_door_block_spans(doc, door_layers, block_name_re):
+        gx0, gy0 = g(p0)
+        gx1, gy1 = g(p1)
+        if _wall_near(walls, gx0, gy0) < _MIN_WALL_HITS:
+            continue
+        if _wall_near(walls, gx1, gy1) < _MIN_WALL_HITS:
+            continue
+        out.append((p0[0], p0[1], p1[0], p1[1]))
+
+    # 문짝 선 경로(opt-in). 스윙 호도 블록도 없이 문짝 선으로만 그린 도면(11_HACCP).
+    #
+    #   ★실측(11): 문짝 선 84개 중 54개가 **양끝 다 벽(문설주)에 닿는다** =
+    #     문이 **닫힌 상태로, 개구부를 가로질러** 그려졌다. 그 선이 곧 개구부 스팬이다.
+    #     18개는 한 끝만 벽(열린 문짝), 12개는 양끝 다 벽 아님(문짝 아님/stray).
+    #
+    #   그래서 iter_door_block_spans 와 **같은 기준**을 쓴다: 양끝이 다 벽에 닿는
+    #   선만 개구부로 인정한다. 열린 문짝(한 끝만 벽)은 개구부 위치가 모호해
+    #   추측하지 않는다(각도로 재구성하려다 회전/거울에 당한 전례가 있다).
+    if leaf_mm:
+        lo, hi = leaf_mm
+        for p0, p1 in iter_door_leaf_lines(doc, door_layers, lo, hi):
+            if _wall_near(walls, *g(p0)) < _MIN_WALL_HITS:
+                continue
+            if _wall_near(walls, *g(p1)) < _MIN_WALL_HITS:
+                continue
+            out.append((p0[0], p0[1], p1[0], p1[1]))
     return out

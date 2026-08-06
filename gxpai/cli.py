@@ -76,6 +76,23 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--spec", required=True)
     gen.add_argument("--refs", required=True)
 
+    # 질의서 한 장으로 도면 한 장 (모듈 1 + 3). CSP 전 단계다.
+    q = sub.add_parser("plan", help="질의서 -> 배치 -> 자기검증 -> DXF")
+    q.add_argument("questionnaire", help="질의서 텍스트 파일(.txt)")
+    q.add_argument("-o", "--out", required=True, help="산출물 폴더")
+    q.add_argument("--title", default="", help="Project Title")
+    q.add_argument("--owner", default="", help="Project Owner")
+    q.add_argument("--drawing-title", default="청정도 구분도")
+    q.add_argument("--drawing-no", default="")
+    q.add_argument("--paper", default="A1", help="A4/A3/A2/A1/A0")
+    q.add_argument("--band-mm", type=float, default=48000.0,
+                   help="한 띠의 가로 길이(mm)")
+
+    # 가상 발주 리허설. 실무에 쓰기 전에 전 과정을 돌려 본다.
+    reh = sub.add_parser("rehearse", help="가상 발주 시나리오로 전 과정 리허설")
+    reh.add_argument("-o", "--out", required=True, help="산출물 폴더")
+    reh.add_argument("--case", default="", help="한 건만 (sterile_vial 등)")
+
     exp = sub.add_parser("export", help="산출물 내보내기").add_subparsers(dest="sub", required=True)
     exp.add_parser("dxf").add_argument("run_id")
 
@@ -208,6 +225,77 @@ def _cmd_ingest(args) -> int:
     return 0
 
 
+def _cmd_plan(args) -> int:
+    """질의서 -> 도면 한 장. **위반이 있어도 0 을 돌려준다.**
+
+    위반은 실패가 아니다. 산출물이 만들어졌으면 성공이고, 위반 수는 요약에 적힌다.
+    도면을 못 만들었을 때만 1 을 돌려준다.
+    """
+    from pathlib import Path as _P
+
+    from .generate.pipeline import generate_from_questionnaire
+
+    src = _P(args.questionnaire)
+    if not src.exists():
+        print(f"[없음] {src}")
+        return 1
+    text = src.read_text(encoding="utf-8-sig", errors="replace")
+    res = generate_from_questionnaire(
+        text, args.out,
+        project_title=args.title, project_owner=args.owner,
+        drawing_title=args.drawing_title, drawing_no=args.drawing_no,
+        paper=args.paper, band_width_mm=args.band_mm)
+    sev = res.selfcheck.by_severity()
+    print(f"방 {res.room_count}실 -> 그린 방 {res.drawn_count}개 / "
+          f"인접쌍 {res.selfcheck.pairs}")
+    print(f"용지 {res.frame['paper']} 축척 1/{res.frame['scale_denom']}")
+    print("자기검증: " + ("위반 없음" if not sev else
+                       " / ".join(f"{k} {v}" for k, v in sev.items())))
+    for w in res.frame.get("warnings", []):
+        print(f"  [경고] {w}")
+    for f in res.files:
+        print(f"  {f}")
+    print("  ※ 위반 0건은 '안전하다'가 아니다. 요약.md 의 '읽을 때 조심할 것'을 볼 것")
+    return 0
+
+
+def _cmd_rehearse(args) -> int:
+    """가상 발주 리허설. **규칙 잘못이 있으면 1 을 돌려준다.**
+
+    질의서 양식·생성기·배치 때문에 못 잡은 것은 실패가 아니다(고칠 곳이 다르다).
+    규칙도 있고 재료도 있는데 못 잡은 것만 실패다.
+    """
+    from .scenario.cases import ALL, by_key
+    from .scenario.rehearsal import run_all, write_report
+
+    cases = ALL
+    if args.case:
+        c = by_key(args.case)
+        if c is None:
+            print(f"[없음] 시나리오 '{args.case}'. "
+                  f"쓸 수 있는 것: {', '.join(x.key for x in ALL)}")
+            return 1
+        cases = [c]
+
+    results = run_all(args.out, cases)
+    md = write_report(results, args.out)
+    missed = sum(len(r.missed) for r in results)
+    print(f"시나리오 {len(results)}건")
+    for r in results:
+        s = r.checklist.get("summary", {})
+        cd = s.get("CD", {})
+        print(f"  {r.case.key:<14} 방 {r.rooms:>3} 위반 {len(r.violations):>2} "
+              f"| 잡음 {len(r.caught)} 배치가막음 {len(r.prevented)} "
+              f"규칙잘못 {len(r.missed)} "
+              f"질의서 {len(r.need_form)} 생성기 {len(r.need_gen)} "
+              f"배치 {len(r.need_layout)} "
+              f"| CD {cd.get('ok', 0)}/{cd.get('total', 0)}")
+    print(f"  -> {md}")
+    if missed:
+        print(f"  [실패] 규칙 잘못 {missed}건 - 규칙도 있고 재료도 있는데 못 잡았다")
+    return 1 if missed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_output()
     args = build_parser().parse_args(argv)
@@ -228,6 +316,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_graph_build(args)
     if args.command == "run" and sub == "all":
         return _cmd_run_all(args)
+    if args.command == "plan":
+        return _cmd_plan(args)
+    if args.command == "rehearse":
+        return _cmd_rehearse(args)
     # 나머지는 아직 골격.
     return _todo(f"{args.command} {sub}".strip())
 

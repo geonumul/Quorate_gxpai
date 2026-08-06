@@ -97,3 +97,46 @@ def test_회전한_블록의_벽도_바르게_변환된다():
     (x0, y0, x1, y1), = _iter_wall_segments(doc, ["WALL"])
     assert (round(x0), round(y0)) == (0, 0)
     assert (round(x1), round(y1)) == (0, 1000)      # +x 가 +y 로 돌았다
+
+
+def test_접미사_매칭으로_층별_XREF_벽을_잡는다():
+    """08_의료기기_C: 벽이 **층별 XREF** 블록 안이라 실효 레이어명에 층 접두가 붙는다.
+
+    'A-지상2층 평면도$0$하니컴패널' 처럼 층마다 이름이 달라, 정확 매칭이면 층 수만큼
+    변형을 다 나열해야 한다. `*하니컴패널` 접미사 하나로 층 전체를 잡는다.
+    """
+    doc = ezdxf.new()
+    for lay in ("A-지상2층 평면도$0$하니컴패널",
+                "A-지상3층 평면도-1$0$하니컴패널",
+                "가구레이어"):
+        doc.layers.add(lay)
+    msp = doc.modelspace()
+    msp.add_line((0, 0), (100, 0), dxfattribs={"layer": "A-지상2층 평면도$0$하니컴패널"})
+    msp.add_line((0, 500), (100, 500), dxfattribs={"layer": "A-지상3층 평면도-1$0$하니컴패널"})
+    msp.add_line((0, 900), (100, 900), dxfattribs={"layer": "가구레이어"})  # 안 잡혀야 한다
+
+    segs = list(_iter_wall_segments(doc, ["*하니컴패널"]))
+    assert len(segs) == 2                          # 두 층 벽만, 가구는 제외
+    ys = sorted(round(s[1]) for s in segs)
+    assert ys == [0, 500]
+
+
+def test_단독_별표는_여전히_전체를_뜻한다():
+    """접미사 기능을 넣어도 `*` 단독은 예전처럼 '레이어 불문 전부'여야 한다(기준값 보호)."""
+    doc = ezdxf.new()
+    doc.layers.add("아무거나")
+    doc.modelspace().add_line((0, 0), (100, 0), dxfattribs={"layer": "아무거나"})
+    assert len(list(_iter_wall_segments(doc, ["*"]))) == 1
+
+
+def test_접미사와_정확매칭을_섞어_쓸_수_있다():
+    doc = ezdxf.new()
+    for lay in ("A-지상2층 평면도$0$하니컴패널", "WALL", "잡레이어"):
+        doc.layers.add(lay)
+    msp = doc.modelspace()
+    msp.add_line((0, 0), (100, 0), dxfattribs={"layer": "A-지상2층 평면도$0$하니컴패널"})
+    msp.add_line((0, 500), (100, 500), dxfattribs={"layer": "WALL"})
+    msp.add_line((0, 900), (100, 900), dxfattribs={"layer": "잡레이어"})
+
+    segs = list(_iter_wall_segments(doc, ["*하니컴패널", "WALL"]))
+    assert len(segs) == 2

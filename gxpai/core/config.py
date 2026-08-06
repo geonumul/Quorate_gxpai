@@ -47,3 +47,9 @@ def raw_dir() -> Path:
     """
     p = Path(os.environ.get("GXPAI_RAW_DIR", "raw"))
     return p if p.is_absolute() else repo_root() / p
+
+
+def artifacts_dir() -> Path:
+    """산출물 폴더. 발주처 도면 파생물이라 **git 에 안 올라간다**(out/ = gitignore)."""
+    p = Path(os.environ.get("GXPAI_ARTIFACTS_DIR", "out"))
+    return p if p.is_absolute() else repo_root() / p

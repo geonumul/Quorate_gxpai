@@ -1,0 +1,77 @@
+{
+ "name": "koru_urs_v1",
+ "industry": "gmp",
+ "note": "코루제약 K사 `Clean Room 시공 사용자 요구규격서`(2021-05-04, 시공사 전달본)에서 직접 읽은 값. **발주처가 문서로 준 값이라 우리 제안값이 아니다.** 다만 이 프로젝트의 발주처인지는 확인이 필요하다 - 참고 샘플일 수 있다",
+ "grade_rank": {
+  "A": 5,
+  "B": 4,
+  "C": 3,
+  "D": 2,
+  "CNC": 1,
+  "UC": 0,
+  "NC": 0
+ },
+ "clean_min": "D",
+ "grade_floor": "D",
+ "design_ach": {
+  "C": 30.0,
+  "D": 20.0,
+  "CNC": 10.0
+ },
+ "step_pa": 12.0,
+ "conditions": {
+  "C": {
+   "온도": "15~25℃",
+   "습도": "0~75%",
+   "최종필터": "Terminal HEPA"
+  },
+  "D": {
+   "온도": "15~25℃",
+   "습도": "0~75%",
+   "최종필터": "Terminal HEPA"
+  },
+  "CNC": {
+   "온도": "1~30℃",
+   "습도": null,
+   "최종필터": "Medium + Pre Filter"
+  },
+  "UC": {
+   "온도": "1~30℃",
+   "습도": null,
+   "최종필터": null
+  }
+ },
+ "rules_on": [
+  "ADJ-001",
+  "ADJ-002",
+  "ADJ-007",
+  "PRES-002",
+  "PRES-007"
+ ],
+ "rule_cfg": {
+  "ADJ-001": {
+   "max_jump": 1
+  },
+  "ADJ-007": {
+   "clean_grades": [
+    "C",
+    "D"
+   ],
+   "outside_grades": [
+    "NC",
+    "UC"
+   ]
+  },
+  "PRES-002": {
+   "diff_grade_pa": [
+    12,
+    999
+   ],
+   "same_grade_min_pa": 6,
+   "same_grade_equal_ok": false
+  },
+  "PRES-007": {
+   "analog_max_pa": 50
+  }
+ }
+}

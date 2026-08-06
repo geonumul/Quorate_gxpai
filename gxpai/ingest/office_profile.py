@@ -122,7 +122,9 @@ def scan(doc, max_depth: int = 5) -> dict:
                 continue
 
             if t in ("TEXT", "MTEXT"):
-                s = (e.plain_text() if t == "MTEXT" else e.dxf.text).strip()
+                from gxpai.ingest.dxftext import normalize_text
+                s = normalize_text(e.plain_text() if t == "MTEXT"
+                                   else e.dxf.text)
                 if s:
                     try:
                         p = e.dxf.insert
@@ -213,14 +215,34 @@ def _pick_number_pattern(texts) -> tuple[str, str, Counter]:
     return (best, src, use[best], alts)
 
 
+# CAD 시스템 레이어. **절대 벽이 아니다.**
+#
+#   Defpoints  AutoCAD 가 치수 보조점을 넣는 레이어. 출력되지 않는다.
+#   ASHADE     옛 렌더링용
+#   XREF 프레임, 도곽선 등
+#
+# 기준 시설에서 `Defpoints` 가 벽 후보 **1순위**로 올라왔다(진짜 벽 `하니컴패널` 은 4위).
+# 길고 축에 나란한 선분이 많으니 점수가 높게 나온다. 기하만 보면 속는다.
+SYSTEM_LAYERS = ("DEFPOINTS", "ASHADE", "AME_FRZ", "XREF", "$", "VIEWPORT", "DWGPROPS")
+
+
+def _is_system_layer(lay: str) -> bool:
+    up = lay.upper()
+    return any(k in up for k in SYSTEM_LAYERS)
+
+
 def _score_walls(sc) -> list[tuple[str, float, str]]:
     """벽 후보 레이어. **이름으로 짐작하지 않고 기하로 센다.**
 
     벽 = 길고(≥500mm) 축에 나란한 선분이 많다. 이름 힌트는 가산점일 뿐이다.
     (`크린판넬` 로 짐작했다가 96개 방이 하나로 뭉친 적이 있다)
+
+    다만 **CAD 시스템 레이어는 뺀다.** 기하만 보면 Defpoints 가 1순위로 올라온다.
     """
     out = []
     for lay, lens in sc["segs"].items():
+        if _is_system_layer(lay):
+            continue
         n = len(lens)
         if n < 20:
             continue
@@ -303,6 +325,23 @@ def _score_sheets(sc) -> list[tuple[str, int, str]]:
     return sorted(out, key=lambda t: -t[1])[:3]
 
 
+def _suspect_layers(texts) -> list[str]:
+    """방번호나 이름이 든 레이어 중 **임시 레이어처럼 보이는 것**을 짚어 준다.
+
+    기준 시설에서 `TMP_TXT`(TMP = temporary)를 읽고 있었다. 그 임시본에는 낡은 번호가
+    남아 있어서, 실제로 4507 인 방을 4504 로 읽었다. 방 17개(기계실, 계단실, 휴게실)를
+    통째로 놓쳤고, 천장고도 못 봤다.
+
+    **아무 신호도 없었다.** 예외도 안 나고 0건도 아니었다. 방이 94개 나오니 그럴듯했다.
+
+    이름만 보고 자동으로 빼지는 않는다. 사무소마다 이름 규칙이 다르다. 짚어만 준다.
+    """
+    from .layer_audit import looks_temporary
+
+    lays = {lay for _x, _y, _s, lay in texts}
+    return sorted(l for l in lays if looks_temporary(l))
+
+
 def analyze(doc) -> dict:
     """도면 하나를 훑어 **프로파일 초안 + 근거**를 낸다."""
     sc = scan(doc)
@@ -337,6 +376,9 @@ def analyze(doc) -> dict:
         "인터락_이름힌트": [l for l in sc["segs"] | sc["arcs"] if _hint(l, "interlock")][:3],
         "풍량_이름힌트": [(l, n) for l, n in num_only.most_common(5) if _hint(l, "airflow")][:3],
         "숫자만_있는_레이어": num_only.most_common(5),
+        # 임시 레이어 경고. 기준 시설에서 TMP_TXT(임시본)를 읽다가 방 17개와 천장고를
+        # 통째로 놓쳤다. 아무 신호도 없었다. 새 사무소에서도 똑같이 나올 수 있다.
+        "임시레이어_주의": _suspect_layers(texts),
         "_요약": {"레이어": len({l for _x, _y, _s, l in texts}) ,
                 "텍스트": len(texts), "블록종류": len(sc["inserts"])},
     }

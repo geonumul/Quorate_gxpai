@@ -81,6 +81,26 @@ def evaluate(adjacency: list[AdjPair], rooms: list[RoomView], cfg: dict) -> list
         if not ga or not gb:
             continue                      # 등급 미상 → 판정 불가
 
+        # ★제형 기본값과 도면 값을 맞대 놓고 위반이라 부르면 안 된다 (2026-07-24 추가)
+        #
+        # 주사제 시설을 처음 돌렸을 때 이 규칙이 16건을 잡았다. 그런데 전부
+        # **한쪽은 도면에서 읽은 등급, 다른 쪽은 우리가 제형에서 유추한 기본값**이었다.
+        #
+        #     방 272개 중 등급 169개
+        #        도면에서 읽음   12개  <- 사실
+        #        제형 기본값 B  160개  <- 우리 가정. 미팅 발언에서 유추했다
+        #
+        #     "2081(등급 B) <-> 2089(등급 D) 등급 2단계 차"
+        #      ^^^^ 기본값        ^^^^ 도면
+        #
+        # 이건 **우리 가정을 사실과 맞대고 위반이라 우기는 것**이다. 근거 없는 관행을
+        # 법인 것처럼 판정하지 않는다는 철칙에 정면으로 어긋난다. 게다가 복도, 사무실까지
+        # 전부 B 로 깔아 놓았으니 위반이 안 나올 수가 없다.
+        #
+        # zone(사람이 프로파일에 지정)과 drawing(도면)은 근거다. product_default 는 아니다.
+        if "product_default" in (ra.grade_source, rb.grade_source):
+            continue
+
         # 예외: 전실, 에어락, 패스박스는 등급 완충 장치다. 이를 경유하면 '직접 인접'이 아니다.
         if _is_airlock(ra.name, words) or _is_airlock(rb.name, words):
             continue

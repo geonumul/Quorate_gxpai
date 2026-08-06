@@ -112,19 +112,70 @@ def check_units(doc, path) -> str | None:
         code = int(doc.header.get("$INSUNITS", 0) or 0)
     except (TypeError, ValueError):
         code = 0
+
+    span = _drawing_span(doc)
+    looks_mm = span is not None and span > 5_000        # 5m 넘으면 mm 로 그린 것이다
+
     if code == 4:
-        return None                                  # 밀리미터 - 정상
+        # 헤더가 mm 라고 한다. 좌표도 그런지 본다.
+        if span is not None and span < 500:
+            return (f"{Path(path).name}: 헤더는 밀리미터($INSUNITS=4)라는데 "
+                    f"도면 크기가 {span:,.0f} 도면단위뿐이다. "
+                    f"mm 라면 {span/1000:.1f}m 짜리 건물이다. 좌표를 확인하라")
+        return None                                    # 밀리미터 - 정상
+
     name = _INSUNITS.get(code, (f"코드 {code}", None))[0]
+
+    # 헤더가 mm 가 아니라고 한다. 그런데 **좌표를 재 보면 mm 인 경우가 많다.**
+    #
+    # 참고도면 5장이 전부 `$INSUNITS=6`(미터)라고 적혀 있었다. 그대로 믿고 경고를 냈다.
+    # 그런데 도면 크기가 61,529 도면단위다. 미터라면 **61km 짜리 건물**이다. 말이 안 된다.
+    # mm 로 보면 62m x 29m - 2층 건물로 딱 맞는다.
+    #
+    # **헤더는 거짓말을 한다.** CAD 사용자가 안 건드리거나 잘못 설정한 채로 둔다.
+    # 좌표를 재서 교차검증해야 한다. 안 그러면 멀쩡한 도면에 거짓 경고를 낸다.
+    # 거짓 경고를 내면 진짜 경고도 무시당한다.
+    if looks_mm:
+        return (f"{Path(path).name}: 헤더는 **{name}**($INSUNITS={code})라는데 "
+                f"도면 크기가 {span:,.0f} 도면단위다. {name}라면 말이 안 되는 크기라 "
+                f"**실제로는 밀리미터**로 보인다(= {span/1000:,.0f}m). "
+                f"그대로 mm 로 처리한다. 헤더가 잘못 설정된 것으로 보이나 확인은 필요하다")
+
     if code == 0:
         return (f"{Path(path).name}: 단위계($INSUNITS)가 **지정되지 않았다**(0). "
                 f"우리는 mm 로 가정하고 처리한다 - 좌표, 면적이 상식적인지 확인하라")
+
     scale = _INSUNITS.get(code, (None, None))[1]
-    return (f"{Path(path).name}: 단위계가 **{name}**($INSUNITS={code})다. "
-            f"우리 코드는 전부 **밀리미터**를 가정한다"
+    return (f"{Path(path).name}: 단위계가 **{name}**($INSUNITS={code})다"
+            + (f" (도면 크기 {span:,.0f} 도면단위)" if span else "")
+            + f". 우리 코드는 전부 **밀리미터**를 가정한다"
             + (f" (1{name} = {scale:g}mm → 모든 거리, 면적이 {scale:g}배 어긋난다)"
                if scale else "")
             + ". 방 경계, 면적, 화살표 귀속이 **조용히 틀린 값**을 낸다. "
               "도면을 mm 로 변환해 다시 넣어라")
+
+
+def _drawing_span(doc, sample: int = 6000) -> float | None:
+    """도면의 대략적인 크기(도면단위). 헤더가 거짓말하는지 대조하는 데 쓴다.
+
+    건물은 보통 10~200m 다. mm 로 그렸으면 10,000~200,000 도면단위,
+    m 로 그렸으면 10~200 도면단위가 나온다. 자릿수가 완전히 다르다.
+    """
+    xs: list[float] = []
+    ys: list[float] = []
+    try:
+        for e in doc.modelspace():
+            if e.dxftype() != "LINE":
+                continue
+            xs.extend((e.dxf.start.x, e.dxf.end.x))
+            ys.extend((e.dxf.start.y, e.dxf.end.y))
+            if len(xs) >= sample:
+                break
+    except Exception:                                  # noqa: BLE001
+        return None
+    if len(xs) < 10:
+        return None
+    return max(max(xs) - min(xs), max(ys) - min(ys))
 
 
 def ingest(facility_id: str) -> dict:
@@ -138,12 +189,20 @@ def ingest(facility_id: str) -> dict:
     profile_version = str(profile.get("profile_version", "0"))
     raw = raw_dir() / facility_id
 
+    from ..ingest.extractors.cleanliness_table import CleanlinessTableExtractor
     from ..ingest.extractors.pressure_value import PressureValueExtractor
+    from ..ingest.extractors.rel_pressure import RelPressureExtractor
 
     fp_ex, pr_ex = FloorplanExtractor(), PressureExtractor()
     ga_ex, il_ex, af_ex = GaugeExtractor(), InterlockExtractor(), AirflowExtractor()
     eq_ex, hv_ex, gr_ex = EquipmentExtractor(), HvacExtractor(), GradeExtractor()
     ov_ex, pv_ex = OverviewExtractor(), PressureValueExtractor()
+    cl_ex, rp_ex = CleanlinessTableExtractor(), RelPressureExtractor()
+    # 청정도 도면 산출물. 아직 규칙 판정에 쓰지 않는다(발주처 확인 전까지 보류).
+    zones: list[dict] = []           # AHU 구역별 등급
+    ach_std: list[dict] = []         # 자사 ACH 기준
+    rel_pres: list[dict] = []        # 실간 차압(상대). 절대압력과 섞지 않는다
+    rel_air: list[dict] = []         # 차압풍량(CMH)
     floor_rooms: list[dict] = []
     pres_rooms: list[dict] = []
     equipment: list[dict] = []
@@ -165,6 +224,7 @@ def ingest(facility_id: str) -> dict:
     missing_files: list[str] = []
     unit_warnings: list[str] = []       # 단위계(mm) 위반 - 조용히 틀리면 안 된다
     name_conflicts: list[dict] = []     # 한 이름을 두 방번호가 가져감 = 옆방 이름을 훔침
+    layer_warnings: list[str] = []      # 방 라벨 레이어를 잘못 고른 정황
     for d in fac["drawings"]:
         path = raw / d["filename"]
         if not path.exists():
@@ -173,6 +233,17 @@ def ingest(facility_id: str) -> dict:
         if d["kind"] == "floorplan":
             doc = _read_dxf(str(path), unit_warnings)
             floor_doc = doc                      # 방 경계(벽) 추출에 다시 쓴다
+            # 방 라벨 레이어를 잘못 고르지 않았는지 본다.
+            # 기준 시설에서 임시 레이어(TMP_TXT)를 읽어 방 17개를 놓친 적이 있다.
+            # 아무 신호도 없었다. 예외도 0건도 아니었다. 그래서 검사를 넣는다.
+            from ..ingest.layer_audit import audit as _layer_audit
+            layer_warnings.extend(_layer_audit(doc, profile))
+            # 한 파일에 평면도가 여러 벌 들어 있지 않은지 본다.
+            # 기준 시설은 파일 하나에 한 벌이라 몰랐는데, 새로 받은 15세트를 훑으니
+            # 47장 중 22장이 그랬다. 그대로 넣으면 방 개수가 벌 수만큼 부풀려진다.
+            # 이것도 예외가 안 나고 0건도 아니다. 숫자가 커질 뿐이라 더 위험하다.
+            from ..ingest.sheet_split import audit as _sheet_audit
+            layer_warnings.extend(_sheet_audit(doc, profile))
             for rec in fp_ex.extract(doc, profile):
                 # **kind 를 확인한다.** 예전엔 추출기가 내는 걸 전부 방으로 취급했다 -
                 #   추출기가 새 레코드 종류를 하나라도 내면 **가짜 방**이 생긴다.
@@ -247,6 +318,34 @@ def ingest(facility_id: str) -> dict:
                 rec.payload["source_drawing_id"] = d["id"]
                 overview.append(rec.payload)
             counts["overview"] += 1
+        elif d["kind"] in ("cleanliness", "unknown"):
+            # 청정도 도면. 여기에 AHU 구역별 등급표, 자사 ACH 기준, 실간 차압이 있다.
+            #   발주처가 "내용고형제엔 범례가 없다"며 참고도면을 줬는데, 주사제 세트에는
+            #   범례가 통째로 있었다. 그걸 놓치지 않으려고 전용 갈래를 둔다.
+            #   [주의] 상대 차압을 **절대압력(pressure_pa) 에 넣지 않는다.** 범례가
+            #     '복도 기준 상대 차압' 이라 명시했다. 별도 종류로 모은다.
+            doc = _read_dxf(str(path), unit_warnings)
+            for rec in cl_ex.extract(doc, profile):
+                if rec.kind == "cleanliness_zone":
+                    zones.append(rec.payload)
+                elif rec.kind == "ach_standard":
+                    ach_std.append(rec.payload)
+            for rec in rp_ex.extract(doc, profile):
+                if rec.kind == "room_rel_pressure":
+                    rel_pres.append(rec.payload)
+                elif rec.kind == "rel_airflow":
+                    rel_air.append(rec.payload)
+            # ★차압계, 인터락도 청정도 도면에 있다(02_내용고형제_B 스캔에서 발견).
+            #   전엔 gauge/interlock 을 'gauge'/'interlock' kind 도면에서만 뽑았는데,
+            #   그런 별도 도면이 없는 세트에서는 청정도에 섞여 있다. 여기서도 뽑는다.
+            for rec in ga_ex.extract(doc, profile):
+                gauges.append(rec.payload)
+                counts["gauge"] += 1
+            for rec in il_ex.extract(doc, profile):
+                interlocks.append(rec.payload)
+                counts["interlock"] += 1
+            counts["cleanliness_zone"] = counts.get("cleanliness_zone", 0) + len(zones)
+            counts["rel_pressure"] = counts.get("rel_pressure", 0) + len(rel_pres)
 
     # 평면도와 차압도가 **같은 파일**이면 LBL-001/002(도면 간 대조)는 무의미하다.
     #   참고도면 2층이 그렇다 - 차압 화살표가 평면도 **위에 겹쳐진** 구성이라 시트가 하나다.
@@ -260,6 +359,8 @@ def ingest(facility_id: str) -> dict:
     #   미터 단위 도면은 예외도 0건도 아닌 **그럴듯하게 틀린 숫자**를 낸다.
     for w in unit_warnings:
         print(f"  [경고] 단위계: {w}")
+    for w in layer_warnings:
+        print(f"  [경고] 레이어: {w}")
     for nc in name_conflicts:
         print(f"  [주의] 이름 충돌: '{nc['name']}' 를 방 {', '.join(nc['room_nos'])} 가 "
               f"함께 가져갔다 - 한쪽은 **옆방 이름을 훔친 것**이다")
@@ -368,6 +469,22 @@ def ingest(facility_id: str) -> dict:
         #   차압계 도면이 없는 시설이면 has_gauge 를 NULL 로 둔다 → PRES-005 는 판정하지 않는다.
         #   빈 목록을 "차압계가 하나도 없다"로 오해하면 전 구간이 거짓 위반이 된다.
         n_gauge = _attach_gauges(run_id, gauges) if gauges else 0
+        # 청정도 산출물을 JSON 으로 남긴다. **DB 스키마를 아직 안 만들었고, 판정에도
+        # 안 쓴다**(발주처 확인 전까지 보류). 그래도 버리지 않고 남긴다 - 도면에서
+        # 애써 찾은 것이다. out/ 은 gitignore 라 발주처 파생물이 새어 나가지 않는다.
+        if zones or ach_std or rel_pres or rel_air:
+            import json
+
+            from .config import artifacts_dir
+            d = artifacts_dir() / facility_id
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "cleanliness.json").write_text(json.dumps({
+                "run_id": run_id,
+                "zones": zones, "ach_standard": ach_std,
+                "rel_pressure": rel_pres, "rel_airflow": rel_air,
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"  청정도 산출물: 구역 {len(zones)}, 실간차압 {len(rel_pres)}, "
+                  f"차압풍량 {len(rel_air)} → out/{facility_id}/cleanliness.json (판정 보류)")
     except Exception as exc:  # noqa: BLE001 - 어떤 실패든 감사에 남긴다
         _finish_run(run_id, "failed", str(exc)[:2000])
         raise
@@ -411,6 +528,8 @@ def ingest(facility_id: str) -> dict:
         #   기준 도면에선 0건(이름 후보 242 > 방번호 96). 이름이 성긴 도면에서 터진다.
         #   이름이 틀리면 그 방의 압력 유형, 에어락, 복도 판정이 전부 틀어진다.
         "name_conflicts": name_conflicts,
+        # 방 라벨 레이어를 잘못 골랐을 만한 정황. 비어 있어야 정상이다.
+        "layer_warnings": layer_warnings,
         "missing_drawings": missing_files,
     }
 
@@ -505,6 +624,8 @@ def _merge(floor_rooms, pres_rooms, collisions: list[str] | None = None) -> list
             "room_no": r["room_no"], "name": r["name"], "floor": r["floor"],
             "sheet": r["sheet"], "plan_x": r["plan_x"], "plan_y": r["plan_y"],
             "source_drawing_id": r.get("source_drawing_id"), "pressure_name": None,
+            # 도면이 방 이름 옆에 적어 둔 천장고. ACH 계산에 쓴다.
+            "ceiling_height_m": r.get("ceiling_height_m"),
         }
     for r in pres_rooms:
         key = r["room_no"]
@@ -712,7 +833,8 @@ def _load(facility_id, run_id, profile_version, rooms, equipment, ahus, overview
     # run 행은 이미 _create_run 이 만들었다. 여기선 payload 만 적재(멱등 DELETE 는 append-only
     # 모델에선 무의미하므로 제거). 매 ingest = 새 run_id 라 room 재삽입 충돌 없음.
     with connect() as conn, conn.cursor() as cur:
-        room_points = []  # (room_id, plan_x, plan_y) - 장비 귀속용
+        room_points = []  # (room_id, plan_x, plan_y) - 장비 귀속용(폴백)
+        room_id_by_no: dict[str, int] = {}   # 방번호 -> id. 경계 기반 귀속에 쓴다
         for r in rooms:
             cur.execute(
                 """INSERT INTO room (facility_id, run_id, room_no, name, pressure_name,
@@ -720,9 +842,9 @@ def _load(facility_id, run_id, profile_version, rooms, equipment, ahus, overview
                                      source_drawing_id, review_status,
                                      grade, pressure_pa, regime, regime_source,
                                      area_m2, boundary, boundary_method, interlock_count,
-                                     airflow_cmh, grade_source)
+                                     airflow_cmh, grade_source, ceiling_height_m)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'unreviewed',
-                           %s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                           %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
                 (facility_id, run_id, r.get("room_no"), r.get("name"), r.get("pressure_name"),
                  r.get("floor"), r.get("sheet"), r.get("plan_x"), r.get("plan_y"),
                  r.get("pres_x"), r.get("pres_y"), r.get("source_drawing_id"),
@@ -736,19 +858,44 @@ def _load(facility_id, run_id, profile_version, rooms, equipment, ahus, overview
                  # 급기 풍량(CMH). 규칙은 없다 - 데이터로만 둔다.
                  r.get("airflow_cmh"),
                  # 등급이 **어디서 왔나**: drawing / zone / product_default
-                 r.get("grade_source")),
+                 r.get("grade_source"),
+                 # 천장고(m). 도면이 방 이름 옆에 적어 뒀다: '(N)타정4실 (4.5m)'
+                 # HVAC-001 이 "천장고가 없어서 판정 불가"였는데 도면이 갖고 있었다.
+                 r.get("ceiling_height_m")),
             )
             rid = cur.fetchone()[0]
             room_points.append((rid, r.get("plan_x"), r.get("plan_y")))
+            if r.get("room_no"):
+                room_id_by_no[r["room_no"]] = rid
 
-        # 장비 → 최근접 방 귀속 (method=nearest, Stage 2 에서 contains 승격)
+        # 장비를 방에 붙인다.
+        #
+        # **경계 안에 들어가는지**로 붙이는 게 정확하다. 그 값은 ingest 가 이미 계산해서
+        # `room_no_by_boundary` 에 넣어 뒀다. **그런데 여기서 그걸 안 쓰고 있었다.**
+        # 계산해 놓고 버리고, 다시 '반경 8m 최근접'으로 붙였다.
+        #
+        # 최근접은 틀린다. 72㎡ 충진실의 장비가 1.5㎡ 전실에 붙는다.
+        # 급기 풍량에서 겪은 것과 **완전히 같은 오귀속**이다(NC 3㎡ 방에 187회/hr).
+        #
+        # 경계가 없는 방(계단실, 기계실 등)은 경계로 붙일 수 없다 -> 최근접으로 폴백한다.
+        # 어느 쪽으로 붙였는지 `method` 에 남긴다. 나중에 신뢰도를 따질 수 있어야 한다.
+        #
+        # 실측: 432개 중 경계 안에 확실히 들어가는 건 **64개뿐**이다(15%).
+        #   장비 좌표가 **라벨 텍스트 위치**라, 지시선으로 방 밖에 빼놓은 경우가 많다.
+        #   나머지 368개는 최근접 추정이다. 총 귀속 수는 그대로(386)지만
+        #   **어느 것이 확실하고 어느 것이 추정인지 이제 구분된다.**
+        #   규칙이 장비를 볼 때 method='boundary' 만 믿게 할 수 있다.
         n_eq = 0
         for e in equipment:
-            room_id = _nearest_room_id(e["x"], e["y"], room_points)
+            by_bnd = e.get("room_no_by_boundary")
+            room_id = room_id_by_no.get(by_bnd) if by_bnd else None
+            method = "boundary" if room_id is not None else "nearest"
+            if room_id is None:
+                room_id = _nearest_room_id(e["x"], e["y"], room_points)
             cur.execute(
                 """INSERT INTO equipment (run_id, facility_id, name, room_id, x, y, method)
                    VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                (run_id, facility_id, e["name"], room_id, e["x"], e["y"], e["method"]),
+                (run_id, facility_id, e["name"], room_id, e["x"], e["y"], method),
             )
             if room_id is not None:
                 n_eq += 1

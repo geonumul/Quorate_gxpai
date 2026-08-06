@@ -119,3 +119,70 @@ def test_전실도_관문이다():
              RoomView(room_no="C1", name="무균 조제실", grade="B")]
     adj = [AdjPair("G1", "A1", via_door=True), AdjPair("A1", "C1", via_door=True)]
     assert adj_002.evaluate(adj, rooms, CFG) == []
+
+
+def test_제형기본값_등급으로_청정실_판정하지_않는다():
+    """ADJ-002 도 ADJ-001 처럼 product_default 를 청정실로 쓰면 안 된다.
+
+    주사제 시설에서 이 규칙이 38건을 잡았는데 전부 거짓이었다.
+    회의실, 엘리베이터가 '등급 B'로 clean 에 들어갔다 - 그 B 는 도면이 아니라
+    우리가 제형에서 유추한 기본값이다. 우리 가정을 근거로 위반이라 우기면 안 된다.
+    """
+    from gxpai.compliance.checks.adj_002 import evaluate
+    # 회의실이 제형 기본값 B, 복도와 직결. 게이트가 없으면 거짓 위반이 난다.
+    rooms = [RoomView(room_no="1003", name="회의 및 접견실", grade="B",
+                      grade_source="product_default"),
+             RoomView(room_no="1008", name="일반복도", grade=None)]
+    adj = [AdjPair(a="1003", b="1008", via_door=True)]
+    cfg = {"grade_rank": {"A": 4, "B": 3, "C": 2, "D": 1, "CNC": 0, "NC": 0},
+           "clean_min_rank": 3, "enabled": True}
+    assert evaluate(adj, rooms, cfg) == []
+
+
+def test_도면등급이면_판정한다():
+    """같은 구성이라도 등급이 도면 근거면 판정한다. 게이트가 과하게 막으면 안 된다."""
+    from gxpai.compliance.checks.adj_002 import evaluate
+    rooms = [RoomView(room_no="2011", name="청정복도", grade="D", grade_source="drawing"),
+             RoomView(room_no="2005", name="기구 및 비품보관실", grade=None)]
+    adj = [AdjPair(a="2011", b="2005", via_door=True)]
+    cfg = {"grade_rank": {"A": 4, "B": 3, "C": 2, "D": 1, "CNC": 0, "NC": 0},
+           "clean_min_rank": 1, "enabled": True}
+    assert len(evaluate(adj, rooms, cfg)) == 1
+
+
+# ───────────────────────────── 퇴실 체인 (2026-07-30 추가)
+def test_무균퇴실도_관문이다():
+    """도면은 입실 체인과 퇴실 체인을 따로 그린다.
+
+        1073 병원 연구동  : 무균갱의실 -> 무균전실 -> 무균공정실 -> **무균퇴실**
+        1068 장비배치평면도: `Airlock in (Grade B)` / `Airlock out (Grade B/C)`
+
+    `퇴실전실` `퇴실탈의실` 은 전실·탈의로 이미 걸렸지만 `무균퇴실` 은 안 걸렸다.
+    그러면 일반 방으로 남아 `무균공정실 -> 무균퇴실 -> 청정복도` 가
+    **갱의실 우회로로 오인된다**(거짓 위반).
+    """
+    from gxpai.compliance.checks.adj_002 import is_gowning
+    assert is_gowning("무균퇴실-1")
+    assert is_gowning("무균 퇴실-2")
+    assert is_gowning("퇴실 전실-1")
+    assert is_gowning("퇴실 탈의실-2")
+
+
+def test_복도는_어떤_낱말이_들어도_관문이_아니다():
+    """복도를 관문으로 보고 그래프에서 빼면 **진짜 우회로를 숨긴다.**
+
+    거짓 위반보다 나쁘다(놓치는 쪽이니까).
+    """
+    from gxpai.compliance.checks.adj_002 import is_gowning
+    assert not is_gowning("퇴실복도")
+    assert not is_gowning("퇴실 복도")
+    assert not is_gowning("청정복도")
+    assert not is_gowning("갱의실 복도")
+
+
+def test_충전실은_여전히_관문이_아니다():
+    """회귀 방지. `무균 충전실` 은 '전실'을 품고 있지만 관문이 아니다."""
+    from gxpai.compliance.checks.adj_002 import is_gowning
+    assert not is_gowning("무균 충전실")
+    assert not is_gowning("변전실")
+    assert is_gowning("캡슐충전실 전실")      # 이건 진짜 관문이다

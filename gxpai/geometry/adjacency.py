@@ -29,10 +29,32 @@ def load_pairs(run_id: str, pairs: list[tuple[str, str]], method: str = "polygon
     """
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT room_no, id FROM room WHERE run_id=%s AND room_no IS NOT NULL",
+            "SELECT room_no, id, floor FROM room "
+            "WHERE run_id=%s AND room_no IS NOT NULL",
             (run_id,),
         )
-        id_by = dict(cur.fetchall())
+        got = cur.fetchall()
+        # **방번호는 유일하지 않다.** 기존동/증축동이 같은 번호를 쓴 사례가 4건 있다.
+        #   `dict(...)` 로 만들면 **나중 것이 앞 것을 덮어써서** 앞 방이 인접에서
+        #   통째로 사라진다. 예외도 안 나고 간선 수만 줄어 알아채기 어렵다.
+        #   지금은 못 고친다(경계 추출이 방번호로만 짝을 준다) - **세어서 알린다**
+        id_by: dict[str, int] = {}
+        dup: dict[str, int] = {}
+        floors: dict[str, set] = {}
+        for no, rid, fl in got:
+            if no in id_by:
+                dup[no] = dup.get(no, 1) + 1
+            id_by[no] = rid
+            floors.setdefault(no, set()).add(fl)
+        if dup:
+            n = sum(dup.values())
+            worst = sorted(dup.items(), key=lambda t: -t[1])[:5]
+            cross = [k for k, v in floors.items() if k in dup and len(v) > 1]
+            print(f"[ADJ] **방번호 중복 {len(dup)}종 {n}개** - 뒤엣것만 남는다. "
+                  f"예: {', '.join(f'{k}x{v}' for k, v in worst)}"
+                  + (f" / 그중 **층이 다른 것 {len(cross)}종**: "
+                     f"{', '.join(cross[:5])} - 서로 다른 층 방이 "
+                     "한 방으로 뭉쳐 인접이 틀린다" if cross else ""))
 
         edges: set[tuple[int, int]] = set()
         for a, b in pairs:

@@ -1,0 +1,68 @@
+profile_id: f_1ae3a266_draft
+profile_version: draft
+status: draft
+label_entity_types:
+- TEXT
+- MTEXT
+floors:
+  '3': 3F
+  '4': 4F
+  '6': 6F
+floorplan:
+  room_layers:
+  - TEX
+  - TMP_TXT
+  - Defpoint
+  - 장비
+  room_no_regex: ^\((\d{4}(?:-\d+)?)\)$
+  bare_no_regex: ^\d{4}(?:-\d+)?$
+  max_match_dist_mm: 6000
+  name_above_max_mm: 2500
+  name_above_penalty: 1500
+  skip_names:
+  - UP
+  - DN
+  title_attrib_tag: 도면명
+  multiline_merge:
+    max_dy_mm: 800
+    max_dx_mm: 1200
+equipment:
+  layers:
+  - zline
+  - CEN
+_wizard_evidence:
+  paren_hits: 96
+  bare_hits: 44
+  top_name_layers:
+  -
+  - TEX
+    - 339
+  -
+  - Defpoint
+    - 173
+  -
+  - TMP_TXT
+    - 101
+  -
+  - TXT
+    - 29
+  -
+  - TEXT
+    - 16
+  -
+  - 장비
+    - 15
+pressure:
+  rm_layer: RM
+  ta_layer: TA
+  title_layers:
+  - TIT
+  - TXT
+  floor_regex: (\d)(?:rd|th|st|nd)\s+FLOOR
+  arrow_block_prefix: A$
+  ref_pressure_token: Pa
+  name_match_dist_mm: 3000
+  multiline_merge:
+    max_dy_mm: 800
+    max_dx_mm: 1200
+  ta_unit: UNKNOWN

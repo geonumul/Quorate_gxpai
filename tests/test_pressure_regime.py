@@ -253,6 +253,42 @@ def test_pres002_압력데이터_없으면_침묵():
     assert pres_002.evaluate([], rooms, {"enabled": True}) == []
 
 
+# ── PRES-002 적용 범위: Grade D 이상 ───────────────────────────
+# 개념설계 실간차압도 범례가 네 프로젝트에서 같은 문구를 쓴다
+#   (1116 / 1068 / 1089 / 859): "실간차압 설정 구역: Grade D(At Rest) 이상 구역에만 설정"
+CFG2F = {**CFG2, "grade_rank": {"A": 5, "B": 4, "C": 3, "D": 2, "CNC": 1, "NC": 0},
+         "grade_floor": "D"}
+
+
+def test_pres002_CNC끼리는_적용범위_밖():
+    """CNC/NC 구간에 차압 기준을 들이대면 거짓 위반이 난다."""
+    rooms = [RoomView(room_no="A", name="포장실", grade="CNC", pressure_pa=10),
+             RoomView(room_no="B", name="세척실", grade="CNC", pressure_pa=10)]
+    adj = [AdjPair("A", "B")]
+    assert pres_002.evaluate(adj, rooms, CFG2F) == []          # 범위 밖 → 침묵
+    assert pres_002.evaluate(adj, rooms, CFG2) != []           # 범위 제한이 없으면 예전대로
+
+
+def test_pres002_한쪽이라도_D이상이면_검사한다():
+    """CNC ↔ D 는 등급이 바뀌는 구간이라 검사 대상이다."""
+    rooms = [RoomView(room_no="A", name="조제실", grade="D", pressure_pa=30),
+             RoomView(room_no="B", name="포장실", grade="CNC", pressure_pa=10)]
+    v = pres_002.evaluate([AdjPair("A", "B")], rooms, CFG2F)
+    assert len(v) == 1 and v[0]["evidence"]["delta_pa"] == 20   # 등급 상이 [10,15] 밖
+
+
+def test_pres002_도면_설정값은_적용범위보다_우선():
+    """설계자가 그 구간에 차압을 적어 뒀으면 관리 대상이다.
+
+    범위 밖(CNC↔CNC)이어도 도면이 값을 지정했으면 그 값과 대조한다.
+    """
+    rooms = [RoomView(room_no="A", name="포장실", grade="CNC", pressure_pa=10),
+             RoomView(room_no="B", name="세척실", grade="CNC", pressure_pa=10)]
+    rels = [PressureRel(room_high_no="A", room_low_no="B", setpoint_pa=15)]
+    v = pres_002.evaluate([AdjPair("A", "B")], rooms, CFG2F, rels=rels)
+    assert len(v) == 1 and v[0]["evidence"]["setpoint_pa"] == 15
+
+
 # ── ADJ-001: 등급 점프 ─────────────────────────────────────────
 CFGA = {"enabled": True, "max_jump": 1,
         "grade_rank": {"A": 5, "B": 4, "C": 3, "D": 2, "CNC": 1, "NC": 0}}
@@ -377,6 +413,28 @@ def test_충전실은_전실이_아니다():
         assert not is_airlock(n), n
 
 
+def test_충전실_뒤에_뭐가_붙어도_전실이_아니다():
+    """**끝소리 검사로는 부족했다.** 리허설이 잡았다 (2026-07-30).
+
+        무균충전실LAF   endswith('충전실') = False -> 부정 실패
+                       '전실' in h        = True  -> 에어락 (**틀렸다**)
+
+    꼬리에 뭐가 하나만 붙어도 부정이 무력해진다. 그러면 **무균 시설의 충전실이
+    통째로 ADJ-001 검사에서 빠진다.** 실제로 A 등급 LAF 와 C 등급 세척실의
+    2단계 급변을 ADJ-001 이 놓쳤고, **PRES-002 가 대신 잡아서** 드러났다.
+    """
+    from gxpai.compliance.checks._regime import is_airlock
+
+    # 꼬리가 붙어도 충전실은 충전실이다
+    for n in ["무균충전실 LAF", "무균 충전실 LAF", "충전실 A", "충전실1",
+              "캡슐충전실(예비)", "변전실 2", "발전실 B"]:
+        assert not is_airlock(n), n
+
+    # 그런데 **충전실의 전실**은 여전히 에어락이다. 부정이 과하면 반대로 샌다
+    for n in ["캡슐충전실 전실", "무균충전실 전실", "변전실 전실"]:
+        assert is_airlock(n), n
+
+
 def test_충전실_오인이_세_규칙에서_다_막혔나():
     """세 규칙이 **같은 판별 함수**를 쓰는지 고정한다. 한 곳만 고치면 또 샌다."""
     from gxpai.compliance.checks import adj_001, adj_002, adj_005
@@ -441,3 +499,46 @@ def test_프로파일로_동의어를_더_넣을_수_있다():
         assert infer_regime("압출성형실") == CONTAIN            # 이제 안다
     finally:
         _regime.DUST_WORDS = before
+
+
+# ───────────────────────────── 동압(Δ0Pa)이 정상인 경우
+def test_pres002_동일등급_동압은_프로파일이_켤_때만_넘어간다():
+    """979 병원 첨단세포치료제 / 920 세포치료제 차압 주기(문구 동일):
+
+        "기타 동일 청정도 내에서 구획하는 경우 **동압**으로 설정 가능
+         (예: AHU Zoning 등을 위하여 구획하는 경우, 청정도 비관리지역의 Pass Box 등)"
+
+    구획 사유가 GMP 가 아니면 차압을 안 준다. 그게 설계다.
+    그러나 **사유를 도면에서 알 수 없다.** 그래서 기본값은 검사이고,
+    프로파일이 켤 때만 넘긴다. 우리가 임의로 면제하지 않는다.
+    """
+    rooms = [RoomView(room_no="A", name="타정1실", grade="D", pressure_pa=15),
+             RoomView(room_no="B", name="타정2실", grade="D", pressure_pa=15)]
+    adj = [AdjPair("A", "B")]
+    # 기본값: 사내 기준 5~10Pa 을 벗어나므로 잡는다
+    v = pres_002.evaluate(adj, rooms, CFG2)
+    assert len(v) == 1 and v[0]["evidence"]["delta_pa"] == 0
+    # 프로파일이 허용하면 넘어간다
+    v2 = pres_002.evaluate(adj, rooms, {**CFG2, "same_grade_equal_ok": True})
+    assert v2 == []
+
+
+def test_pres002_등급이_다르면_동압_예외가_적용되지_않는다():
+    """도면은 '**동일 청정도** 내에서 구획하는 경우'라고 범위를 적는다."""
+    rooms = [RoomView(room_no="A", name="타정1실", grade="C", pressure_pa=15),
+             RoomView(room_no="B", name="복도", grade="D", pressure_pa=15)]
+    v = pres_002.evaluate([AdjPair("A", "B")], rooms,
+                          {**CFG2, "same_grade_equal_ok": True})
+    major = [x for x in v if x["severity"] == "major"]
+    assert len(major) == 1
+    assert "등급 상이" in major[0]["message"]
+    # 등급이 다른 Δ0 은 고시 참고치(10Pa) 미달 경고도 함께 난다
+    assert any(x["severity"] == "minor" for x in v)
+
+
+def test_pres002_동압_예외는_Δ0_에만_적용된다():
+    rooms = [RoomView(room_no="A", name="타정1실", grade="D", pressure_pa=15),
+             RoomView(room_no="B", name="타정2실", grade="D", pressure_pa=13)]
+    v = pres_002.evaluate([AdjPair("A", "B")], rooms,
+                          {**CFG2, "same_grade_equal_ok": True})
+    assert len(v) == 1          # Δ2Pa 는 여전히 기준(5~10) 밖이다

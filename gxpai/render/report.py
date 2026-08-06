@@ -78,8 +78,17 @@ def _metrics(cur, run_id, facility_id) -> dict:
     flow = one("SELECT count(*) FROM room WHERE run_id=%s AND airflow_cmh IS NOT NULL", run_id)
     grd = one("SELECT count(*) FROM room WHERE run_id=%s AND grade IS NOT NULL", run_id)
     pa = one("SELECT count(*) FROM room WHERE run_id=%s AND pressure_pa IS NOT NULL", run_id)
+    # 천장고: 도면이 방 이름 옆에 적어 뒀다('(N)타정4실 (4.5m)').
+    #   HVAC-001 이 "천장고가 없어 판정 불가"라고 발주처 요청 목록에까지 올렸는데
+    #   도면이 이미 갖고 있었다. 우리가 임시 레이어를 읽느라 못 봤다.
+    ceil = one("SELECT count(*) FROM room WHERE run_id=%s AND ceiling_height_m IS NOT NULL",
+               run_id)
+    # 방번호 충돌: 같은 번호가 두 방에. 한쪽이 버려져 **검사조차 못 받는다**.
+    dup = one("SELECT count(*) FROM room_no_conflict WHERE run_id=%s", run_id)
     return {
         "번호방": numbered, "양쪽도면 매칭": both, "무번호 공간": unnum,
+        "천장고(도면 표기)": ceil,
+        "방번호 충돌": dup,
         # 방 경계: 벽 flood-fill. 못 구한 방은 조용히 넘기지 않고 여기서 빠진다
         "방 경계(면적)": bnd,
         "청정등급": grd, "절대압력(Pa)": pa,

@@ -12,11 +12,66 @@ from __future__ import annotations
 from ezdxf.tools.text import plain_text
 
 
+# **눈에 안 보이는 공백들.** 도면 글자에 실제로 섞여 있다.
+#
+# 정독하다 나왔다. 발주처 도면 15세트에서 뽑은 청정등급이 10가지였는데
+# 그중 넷이 `Grade\xa0B` `Grade\xa0C` `Grade\xa0D` `ISO\xa08` 이었다.
+# `\xa0` 는 줄바꿈 없는 공백(non-breaking space)이라 보통 공백과 **다른 글자**다.
+#
+#     Grade D  와  Grade\xa0D  가 서로 다른 등급으로 세진다
+#
+# 예외가 안 난다. 등급 종류만 는다. 방에 등급을 배정할 때 한쪽이 통째로
+# 안 걸리고, `adj_*` 의 등급 계단 검사도 조용히 빗나간다.
+_BLANKS = {
+    "\xa0": " ",        # non-breaking space. 한글 문서에서 복사하면 딸려온다
+    " ": " ",      # figure space
+    " ": " ",      # narrow no-break space
+    "　": " ",      # 전각 공백. 한글 입력기에서 나온다
+    "​": "",       # zero width space. 눈에 아예 안 보인다
+    "﻿": "",       # BOM 이 글자 안에 박힌 것
+}
+
+
+def normalize_text(s: str) -> str:
+    """도면 글자를 견줄 수 있는 꼴로. **보이지 않는 공백을 보통 공백으로.**
+
+    `strip()` 만으로는 안 된다. `\\xa0` 는 파이썬이 공백으로 안 쳐서
+    `"Grade\\xa0D".split()` 이 한 덩이로 나온다.
+    """
+    for a, b in _BLANKS.items():
+        if a in s:
+            s = s.replace(a, b)
+    return s.strip()
+
+
+def _pct(s: str) -> str:
+    """AutoCAD 의 `%%%` (퍼센트 기호) 를 `%` 로.
+
+    **ezdxf 의 `plain_text` 가 이것만 못 푼다.** 1.4.4 로 확인했다.
+    `%%c`(Ø) `%%d`(°) `%%p`(±) `%%u`(밑줄) 은 다 푸는데 `%%%` 는 표에 없다.
+
+    그런데 **어떤 때는 되고 어떤 때는 안 된다** - 이게 더 나쁘다.
+
+        '50%%%'      -> '50%'        된다
+        '70%%%이하'   -> '70%%%이하'   안 된다
+        'x %%% y'    -> 'x %%% y'    안 된다
+
+    되는 쪽이 우연이다. 문자열 끝에서는 `peek(2)` 가 빈 문자열을 주고
+    `"" in "kou"` 가 참이라 그냥 먹어 치운다. 코드를 알아본 게 아니다.
+
+    실제 자료에서 `%%%` 가 **4,408건**(파일 546개) 나온다. 대부분
+    습도(`70%%%이하`, `50±10%%%`)와 건폐율, 용적률에 붙는다.
+
+    plain_text 앞에서 먼저 바꾼다. `%%%c` 같은 조합은 도면에 없다.
+    """
+    return s.replace("%%%", "%") if "%%%" in s else s
+
+
 def normalize_dxf_text(entity) -> str:
     """엔티티의 표시 텍스트를 포맷 코드가 제거된 순수 문자열로 반환 (R-A1)."""
     if entity.dxftype() == "MTEXT":
-        return entity.plain_text().strip()
-    return plain_text(entity.dxf.text).strip()
+        return normalize_text(_pct(entity.plain_text()))
+    return normalize_text(plain_text(_pct(entity.dxf.text)))
 
 
 def text_position(entity):

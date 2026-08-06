@@ -1,0 +1,83 @@
+# medical_b_2026.yaml - 07_의료기기필러_B 시설. 신규 (2026-07-26)
+#
+# 08_C 와 같은 설계사무소로 보인다(파일 구성 A-201~206 평면도 + M2-01~18 청정도 동일).
+# 그러나 방번호 체계는 08 과 **다르다.** 사무소가 같아도 프로젝트마다 다를 수 있다.
+#
+# 구조(직접 확인):
+#   방 코드 274개(유일 273, 3O109 만 2번 - 방번호 충돌 의심, 08 의 G402 와 같은 유형).
+#   코드 = **[층][구역문자][일련3자리]**. 08 과 반대로 **첫 글자가 층**이다.
+#     1P202 -> 1층, 3O109 -> 3층. 08 은 F101 처럼 구역문자가 먼저였다.
+#   층 분포 1F:111 2F:94 3F:68 4F:1(옥탑성).  구역문자 P/A/W/U/Q/O/R.
+#   이름 623개, 코드 위에 100%(274/0)로 온다.
+#   벽은 **단일 XREF** 'X_PLAN$0$...'(08 의 층별 XREF 와 다르다. 06 과 유사).
+profile_id: medical_b_2026
+profile_version: "1"
+description: "의료기기필러 B. 코드 [층][구역][일련](1P202). 이름·번호 둘 다 TEX. 벽은 단일 XREF."
+
+# 층은 방코드의 **첫 글자**다. 1P202 -> 1층. (08 은 2번째였다 - 사무소 같아도 다르다)
+floors:
+  "1": 1F
+  "2": 2F
+  "3": 3F
+  "4": 4F
+
+label_entity_types: [TEXT, MTEXT]
+
+floorplan:
+  # 번호와 이름이 같은 TEX 레이어에 있다(08 과 동일 구조).
+  room_layers: ["TEX"]
+  # 코드: [층1자리][구역문자][일련3자리]. 08(문자먼저)과 자릿수 순서가 반대다.
+  room_no_regex: '^(\d[A-Z]\d{3})$'
+  bare_no_regex: '^\d[A-Z]\d{3}$'
+  # 층은 코드의 **첫 글자**(1P202 -> '1'). floor_char_index 기본 0.
+  floor_char_index: 0
+  max_match_dist_mm: 4000
+  # 이름이 코드 **위**에 100% 온다(274 vs 0).
+  name_side: above
+  name_above_max_mm: 2500
+  name_above_penalty: 1500
+  # 순수 숫자(격자 치수)와 축 기호(bubble)를 이름 후보에서 뺀다.
+  name_exclude_regex: '^([0-9,]{2,7}|[XY][0-9]{1,2})$'
+  skip_names: [UP, DN, "-", "P/B", "P/T", "PS", "Deck"]
+  title_attrib_tag: "도면명"
+  multiline_merge:
+    max_dy_mm: 800
+    max_dx_mm: 1200
+
+# 평면도는 6장이 가로로 나열됐을 뿐 층별 1벌씩(코드 중복 1건뿐, 3O109).
+# 벌 복제가 아니므로 sheet.bbox 불필요.
+
+grades:
+  # 등급은 08 과 마찬가지로 생산실 평면도에 거의 없다(청정도 도면에 있을 것).
+  # 우선 이름 인라인만 잡는다. 청정도 구역해결은 08 과 공통 과제(docs/16).
+  layers: ["TEX"]
+
+# 벽/문은 단일 XREF 'X_PLAN$0$...' 안이다. 정확 매칭으로 충분(층별 접두 없음).
+#   초안이다. ingest 후 방 개수로 확인하고 tune_boundary 로 조정한다.
+boundaries:
+  wall_layers:
+    - "X_PLAN$0$하니컴패널"    # 하니콤 클린룸 벽(주력)
+    - "X_PLAN$0$B-WAL"
+    - "X_PLAN$0$C-WAL"
+    - "X_PLAN$0$D-WAL1"
+    - "X_PLAN$0$D-WAL4"
+    - "X_PLAN$0$wallbrace"
+  door_layers:
+    - "X_PLAN$0$DOOR"
+    - "X_PLAN$0$DOOR-HID"
+  door_barrier_max_mm: 5000
+  seal_doors: true
+  cell_mm: 60
+  close_gap_mm: 200
+  adj_gap_mm: 300
+  min_area_m2: 0.5
+  max_area_m2: 400
+
+label_exclude_blocks: "기둥"
+
+# ⚠제형 의료기기 -> 현재 규칙엔진 NO_RULES 게이트(_scope.py). 위반 미생성.
+#   값어치는 추출·경계·압력. KGMP 청정실 규칙은 발주처 확인 후 별도 게이트.
+# TODO: 인터락(docs 의 'CIRCLE 59쌍')은 이 평면도에 전용 레이어가 없다.
+#   청정도(M2) 또는 다른 레이어 확인 필요. 확인 후 interlock 설정 추가.
+product_type: 의료기기
+grade_zones: {}

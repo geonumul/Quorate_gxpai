@@ -42,36 +42,53 @@ class GaugeExtractor(BaseExtractor):
     kind = "gauge"
 
     def extract(self, doc, profile) -> list[Record]:
+        import re
+
+        from ..blockwalk import walk, world_point
+        from ..dxftext import normalize_dxf_text, text_position
+
         cfg = profile.get("gauge") or {}
         layers = {l for l in (cfg.get("layers") or [])}
         if not layers:
             return []
+        # ★차압계 표기가 세트마다 다르다.
+        #   참고도면: '차압계-아날로그' 같은 **레이어명** + 기호(INSERT/CIRCLE)
+        #   02_내용고형제_B: TEXT 로 'MAGNEHELIC' (레이어는 그냥 TEXT)
+        #   -> text_regex 가 있으면 **텍스트 내용**으로 거른다. 없으면 레이어명만 본다.
+        text_re = re.compile(cfg["text_regex"], re.I) if cfg.get("text_regex") else None
 
         out: list[Record] = []
-        for e in doc.modelspace():
-            try:
-                lay = e.dxf.layer
-            except AttributeError:
-                continue
+        # 블록 안까지 재귀한다. 차압계 기호가 블록 정의 안에 있는 도면이 있다.
+        for e, mat, lay in walk(doc):
             if lay not in layers:
                 continue
             t = e.dxftype()
-            try:
-                if t == "INSERT":
-                    p = e.dxf.insert
-                elif t in ("CIRCLE", "ARC"):
-                    p = e.dxf.center
-                elif t in ("TEXT", "MTEXT"):
-                    p = e.dxf.insert
-                else:
+            if t in ("TEXT", "MTEXT"):
+                # 텍스트는 **내용이 차압계 표기일 때만** 받는다(TEXT 레이어엔 잡것이 많다).
+                s = (normalize_dxf_text(e) or "").strip()
+                if text_re is None or not text_re.search(s):
                     continue
+                x, y = world_point(text_position(e), mat)
+                kind = ("디지털" if "디지털" in s else "아날로그" if "아날로그" in s
+                        else "MAGNEHELIC" if re.search("MAGNEHELIC", s, re.I) else lay)
+                out.append(Record(kind="gauge", payload={
+                    "x": round(x, 1), "y": round(y, 1), "layer": lay,
+                    "gauge_kind": kind, "text": s[:40]}))
+                continue
+            # 기호(참고도면 경로). text_regex 를 준 세트에서는 기호를 세지 않는다
+            # (TEXT 레이어의 온갖 기호가 딸려 오는 걸 막는다).
+            if text_re is not None:
+                continue
+            try:
+                p = e.dxf.insert if t == "INSERT" else \
+                    e.dxf.center if t in ("CIRCLE", "ARC") else None
             except Exception:               # noqa: BLE001
                 continue
+            if p is None:
+                continue
+            x, y = world_point(p, mat)
             out.append(Record(kind="gauge", payload={
-                "x": round(p.x, 1), "y": round(p.y, 1),
-                "layer": lay,
-                # 레이어 이름이 곧 종류다: '차압계-아날로그' / '차압계-디지털'
+                "x": round(x, 1), "y": round(y, 1), "layer": lay,
                 "gauge_kind": ("디지털" if "디지털" in lay else
-                               "아날로그" if "아날로그" in lay else lay),
-            }))
+                               "아날로그" if "아날로그" in lay else lay)}))
         return out

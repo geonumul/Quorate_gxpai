@@ -1,0 +1,111 @@
+# medical_a_2026.yaml - 의료기기필러 A 시설. 신규 (2026-07-26)
+#
+# ★의료기기는 판정할 조문이 거의 없다(시행규칙 별표2, 4줄). ADJ/PRES 규칙을
+#   억지로 들이대지 않는다. 하지만 **데이터가 제일 많다** - 천장고 114, 등급 114,
+#   ISO 등급까지. 추출, 시각화로 값어치가 크다.
+#
+# 주사제필러와 도면 구조가 판박이다(같은 설계사 계열): 여러 벌, TMP_TXT 진짜,
+# 이름에 등급+천장고. 프로파일을 거의 복제했다.
+profile_id: medical_a_2026
+profile_version: "1"
+description: "의료기기필러 A. 이름에 등급+ISO+천장고. 판정 아니라 추출/시각화용."
+
+floors:
+  "1": 1F
+  "2": 2F
+  "3": 3F
+  "4": 4F
+
+label_entity_types: [TEXT, MTEXT]
+
+# ★2벌이 아니라 실은 2벌(본체 x140~490k + 왼쪽 사본 x-740~-300k).
+#   그림으로 확인(out/md6.png): 층이 x 방향 배치(빨강1층->초록2층->파랑3층->주황4층).
+#   6벌 방의 6좌표 중 5개가 같은 자리(중복 엔티티), 1개만 왼쪽 사본.
+#   본체(오른쪽)만 자른다. 여기에 고유 방번호 211종이 다 있다.
+# ★해결됨: dedupe_same_xy_mm 로 5중 중복 병합. 방 249개(번호있음 214).
+#   아래는 원인 기록(같은 함정을 다시 만나면 참고).
+#
+#   **06 은 방 라벨이 같은 자리에 5중으로 겹쳐 그려져 있다.**
+#   예: '2030' 이 좌표 (292866,47177) 에 TMP_TXT 로 5번 + 왼쪽 사본 1번 = 6번.
+#   도면 레이어가 여러 겹 얹힌 것이다(06 특유 - 기준시설, 주사제는 중복 0건 확인).
+#
+#   -> bbox 로 왼쪽 사본은 뺄 수 있지만, **본체 안 5중 중복**은 좌표가 같아
+#      bbox 로 못 뺀다. **같은 좌표(±수mm) 같은 번호 라벨을 병합**해야 한다.
+#      dedupe_same_xy 옵션(미구현)을 06 에만 켜는 작업이 남았다.
+#   근본 수정(FloorplanExtractor 전체)은 안 한다 - 기준시설을 깨뜨릴 위험.
+#
+#   데이터(천장고 121, 등급 95)는 추출기로 바로 나옴을 확인. **적재 금지.**
+sheet:
+  bbox: [140000, 10000, 490000, 65000]
+
+floorplan:
+  room_layers: ["X_PLAN(@500)$0$TMP_TXT"]
+  room_no_regex: '^(\d{4}(?:-\d+)?)$'
+  bare_no_regex: '^\d{4}(?:-\d+)?$'
+  max_match_dist_mm: 4000
+  name_side: above          # 이름 위 288 vs 아래 12
+  name_above_max_mm: 2500
+  name_above_penalty: 1500
+  name_exclude_regex: '^\d{2,5}$'
+  # 06 은 방 라벨이 같은 자리에 5중으로 겹쳐 있다. 같은 번호가 500mm 안에 여러 번이면
+  # 하나로 병합한다(같은 방이다). 사본(왼쪽 -589k)은 멀리 있어 안 합쳐진다 -> bbox 로 뺀다.
+  dedupe_same_xy_mm: 500
+  skip_names: [UP, DN]
+  title_attrib_tag: "도면명"
+  multiline_merge:
+    max_dy_mm: 800
+    max_dx_mm: 1200
+
+pressure:
+  rm_layer: RM
+  ta_layer: TA
+  title_layers: [TIT, TEX]
+  floor_regex: '(\d)(?:rd|th|st|nd)\s+FLOOR'
+  arrow_block_prefix: "A$"
+  ref_pressure_token: "Pa"
+  name_match_dist_mm: 3000
+  ta_unit: UNKNOWN
+
+hvac:
+  ahu_layer_prefix: "AHU"
+  ahu_tag_regex: 'AHU[-\s]?\w+'
+
+equipment:
+  layers: ["X_PLAN(@500)$0$장비", "장비"]
+
+overview:
+  row_dy_mm: 300
+  value_max_dx_mm: 12000
+  keywords: [공사명, 위치, 대지면적, 건축면적, 연면적, 건폐율, 용적률, 구조, 규모, 주용도]
+
+grades:
+  # 등급이 이름 안에 박혀 있다: '청정복도 (Grade C /ISO 8) (약 2.7m)'
+  #   INLINE_GRADE_RE 가 바로 잡는다. ISO 등급은 부가 정보.
+  layers: ["X_PLAN(@500)$0$TMP_TXT"]
+  status: from_drawing
+
+label_exclude_blocks: "기둥"
+
+boundaries:
+  # 하니컴패널(클린룸 벽, 22km) 이 본체. Furniture(가구 33km)는 뺀다.
+  wall_layers:
+    - "X_PLAN(@500)$0$하니컴패널"
+    - "X_PLAN(@500)$0$C-WAL"
+    - "X_PLAN(@500)$0$T200 메탈판넬 그라스울벽(1시간내화)"
+    - "X_PLAN(@500)$0$ETC252"
+  # CEN1(중심선)에 문 스윙 호가 있을 수 있다(주사제 CENTER 처럼). 확인 후 추가.
+  door_layers:
+    - "X_PLAN(@500)$0$DOOR"
+    - "X_PLAN(@500)$0$CEN1"
+  door_barrier_max_mm: 5000
+  seal_doors: true
+  cell_mm: 60
+  close_gap_mm: 200
+  adj_gap_mm: 300
+  min_area_m2: 0.5
+  max_area_m2: 400
+
+# 의료기기. _scope.py 에서 medical_device -> NO_RULES(판정 안 함).
+#   그래도 추출은 다 한다.
+product_type: 의료기기,필러
+grade_zones: {}

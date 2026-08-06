@@ -54,7 +54,10 @@ class AirflowExtractor(BaseExtractor):
                     continue
             except AttributeError:
                 continue
-            t = (e.plain_text() if e.dxftype() == "MTEXT" else e.dxf.text).strip()
+            # 보이지 않는 공백을 먼저 없앤다. `1,200\xa0CMH` 가 숫자 판정에서 샌다
+            from gxpai.ingest.dxftext import normalize_text
+            t = normalize_text(e.plain_text() if e.dxftype() == "MTEXT"
+                               else e.dxf.text)
             if not _NUM.match(t):
                 continue                    # 단위 없는 숫자만. 범례 텍스트는 제외
             p = e.dxf.insert

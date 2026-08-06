@@ -1,0 +1,104 @@
+# osd_b_2026.yaml - 내용고형제 B 시설. 신규 (2026-07-26)
+#
+# ★이 세트가 금맥이다. 전수 스캔에서 발견: 청정도 도면에 **차압계 21개(MAGNEHELIC)
+#   + 인터락 5개 + 절대압력 19개** 가 다 있다. PRES-005(차압계), ADJ-005(인터락)를
+#   **처음 실전 검증**할 수 있는 유일한 완제 세트다(어느 시설도 이 둘을 못 돌렸다).
+#
+# 방번호 체계가 14_내용고형제_C 와 비슷한 S 접두 코드다(같은 발주처).
+profile_id: osd_b_2026
+profile_version: "1"
+description: "내용고형제 B. 방번호 S/D 접두 코드. 청정도에 차압계+인터락+절대압력."
+
+# 층은 방코드 **두 번째 글자**. S2.. -> 2층, D3.. -> 3층, S0.. -> 지하/0층
+floors:
+  "0": B1
+  "2": 2F
+  "3": 3F
+
+label_entity_types: [TEXT, MTEXT]
+
+floorplan:
+  # 방번호는 TEXT 레이어의 S/D 접두 코드(S221, D319). 거리 996mm.
+  #   숫자 4자리(5500, 2600)는 격자 치수라 방번호가 아니다. 한글 449개 중 상당수는
+  #   옥상 설비(집수정, 집진기) - A-201~209 에 옥상층이 섞여 있다.
+  room_layers: ["TEXT"]
+  room_no_regex: '^([SD]\w\d{2})$'
+  bare_no_regex: '^[SD]\w\d{2}$'
+  floor_char_index: 1
+  # 순수 숫자(격자 치수)를 이름 후보에서 뺀다(14_C 와 같은 함정).
+  name_exclude_regex: '^\d{2,5}$'
+  max_match_dist_mm: 4000
+  name_side: above
+  name_above_max_mm: 2500
+  name_above_penalty: 1500
+  skip_names: [UP, DN]
+  title_attrib_tag: "도면명"
+  multiline_merge:
+    max_dy_mm: 800
+    max_dx_mm: 1200
+
+pressure:
+  # 절대압력, 차압은 **청정도 도면(M2-01~06)** 에 있다. 평면도엔 없다.
+  rm_layer: RM
+  ta_layer: TA
+  title_layers: [TIT, TEX]
+  floor_regex: '(\d)(?:rd|th|st|nd)\s+FLOOR'
+  arrow_block_prefix: "A$"
+  ref_pressure_token: "Pa"
+  name_match_dist_mm: 3000
+  ta_unit: UNKNOWN
+
+# ★차압계, 인터락. 청정도 도면에 있다(스캔 확인).
+#   차압계: TEXT 레이어에 'MAGNEHELIC' 21개, 좌표와 함께.
+#   인터락: 'Door Interlocking system', 인터락배치 평면도.
+gauge:
+  layers: ["차압계", "TEXT"]
+  text_regex: 'MAGNEHELIC|차압계|디지털 차압계|아날로그 차압계'
+interlock:
+  layers: ["u-interlock", "인터락", "TEXT"]
+
+hvac:
+  ahu_layer_prefix: "AHU"
+  ahu_tag_regex: 'AHU[-\s]?\w+'
+
+equipment:
+  layers: ["장비"]
+
+overview:
+  row_dy_mm: 300
+  value_max_dx_mm: 12000
+  keywords: [공사명, 위치, 대지면적, 건축면적, 연면적, 건폐율, 용적률, 구조, 규모, 주용도]
+
+grades:
+  layers: ["TEXT"]
+  status: pending_data
+
+label_exclude_blocks: "기둥"
+
+boundaries:
+  # 벽: 온보딩 기하 채점 1위 CENTER(81km)는 중심선이라 뺀다.
+  #   PANNEL-IN(클린룸 패널, 26352선분), WAL, C-WAL 이 진짜 벽. ingest 전 tune_boundary 로 확인.
+  wall_layers:
+    - "PANNEL-IN"
+    - "WAL"
+    - "C-WAL"
+    - "FIN"
+  # ★CENTER 가 주력 문 레이어다. 이름은 '중심선'인데 문 스윙 호가 2259개 있다.
+  #   DOOR 는 891개뿐. CENTER 를 빼면 문 검출 16% 라 flood-fill 이 문 구멍으로 다
+  #   새어 면적초과가 88개나 됐다. 주사제필러와 똑같은 함정(같은 설계사).
+  #   긴 중심선은 door_barrier_max_mm=5000 상한이 거른다.
+  door_layers:
+    - "DOOR"
+    - "DOR"
+    - "x-DOOR"
+    - "CENTER"
+  door_barrier_max_mm: 5000
+  seal_doors: true
+  cell_mm: 60
+  close_gap_mm: 200
+  adj_gap_mm: 300
+  min_area_m2: 0.5
+  max_area_m2: 400
+
+product_type: 내용고형제
+grade_zones: {}

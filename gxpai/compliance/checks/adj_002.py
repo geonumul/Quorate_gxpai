@@ -35,17 +35,25 @@ from __future__ import annotations
 
 from collections import deque
 
+from ._grades import grade_ranks, missing_ranks
 from ._model import AdjPair, RoomView, load_adjacency, load_rooms
 
 # 갱의실, 에어락 - 조문이 말하는 '통과해야 하는 관문'
 # 패스박스, 이송해치가 빠져 있었다. 조문 자체가 "장비와 원자재는 **에어락**을 통해 이동"
 #   이라고 그것을 요구하는데, 관문으로 안 세면 **거짓 위반**(갱의실 우회)이 난다.
-GOWN_WORDS = ("갱의", "탈의", "에어락", "에어록", "air lock", "airlock", "AIRLOCK", "전실",
+# `퇴실` 이 빠져 있었다 (2026-07-30 추가).
+#   도면은 **입실 체인과 퇴실 체인을 따로 그린다.**
+#     1073 병원 연구동  : 무균갱의실 -> 무균전실 -> 무균공정실 -> **무균퇴실**
+#     1068 장비배치평면도: `Airlock in (Grade B)` / `Airlock out (Grade B/C)`
+#     979 세포치료제    : 퇴실전실 / 퇴실탈의실 / 퇴실복도
+#   `퇴실전실` `퇴실탈의실` 은 전실·탈의로 이미 걸렸지만 **`무균퇴실` 은 안 걸렸다.**
+#   그러면 그 방이 일반 방으로 남아 `무균공정실 -> 무균퇴실 -> 청정복도` 경로가
+#   **갱의실 우회로로 오인된다**(거짓 위반).
+GOWN_WORDS = ("갱의", "탈의", "퇴실", "에어락", "에어록", "air lock", "airlock",
+              "AIRLOCK", "전실",
               "샤워", "손세정", "손씻", "세면", "에어샤워", "ANTEROOM",
               "패스박스", "pass box", "PASSBOX", "PASS-BOX", "해치", "hatch")
-# 청정등급 순위 (클수록 깨끗)
-DEFAULT_RANK = {"A": 5, "B": 4, "C": 3, "D": 2, "CNC": 1, "NC": 0}
-
+# 청정등급 순위는 **프로파일이 준다**(`_grades`). 코드가 갖지 않는다
 
 def is_gowning(name: str | None, words=GOWN_WORDS) -> bool:
     """관문(갱의실, 에어락, 전실, 패스박스)인가.
@@ -54,19 +62,31 @@ def is_gowning(name: str | None, words=GOWN_WORDS) -> bool:
       관문으로 오인하면 그래프에서 노드를 끊어 **진짜 위반을 숨긴다.**
     그런데 `캡슐충전실 **전실**` 은 **진짜 관문**이다 →
       부정을 **머리말로만** 해야 한다. 무차별 부분문자열로 걸렀다가 이걸 부정했다.
+
+    `퇴실복도` `청정복도` 처럼 **복도는 어떤 낱말이 들어 있어도 관문이 아니다.**
+      `퇴실` 을 관문 낱말에 넣으면서 `퇴실복도` 가 같이 걸렸다. 복도를 관문으로 보고
+      그래프에서 빼면 **진짜 우회로를 숨긴다** - 거짓 위반보다 나쁘다.
     """
-    from ._regime import NOT_AIRLOCK, head_form
+    from ._regime import NOT_AIRLOCK, head_form, is_corridor
 
     h = head_form(name)
     if not h:
         return False
+    if is_corridor(name):
+        return False                    # 복도는 관문이 아니다
     if any(h.endswith(w.upper()) for w in NOT_AIRLOCK):
         return False
     return any(w.replace(" ", "").upper() in h for w in words)
 
 
 def evaluate(adj: list[AdjPair], rooms: list[RoomView], cfg: dict) -> list[dict]:
-    rank = cfg.get("grade_rank") or DEFAULT_RANK
+    # **등급표가 없으면 GMP 표로 되돌아가지 않는다.** 반도체는 ISO 1~9 라
+    #   여기서 GMP 표를 씌우면 모든 방이 순위를 못 얻어 조용히 0건이 된다.
+    #   0건은 산출물에서 '다 통과'처럼 보인다 - 그래서 사유를 낸다
+    blocked = missing_ranks(cfg, "ADJ-002", "청정실 앞 갱의실 검사")
+    if blocked:
+        return blocked
+    rank = grade_ranks(cfg)
     # 이 등급 이상이면 '청정실'로 본다 (기본 D - 청정등급이 부여된 작업실)
     clean_min = int(cfg.get("clean_min_rank", rank.get("D", 2)))
     words = cfg.get("gowning_words") or GOWN_WORDS
@@ -103,6 +123,15 @@ def evaluate(adj: list[AdjPair], rooms: list[RoomView], cfg: dict) -> list[dict]
         if is_gowning(r.name, words):
             continue                      # 갱의실은 관문이지 목적지도 출발지도 아니다
         k = rk(r)
+        # ★제형 기본값 등급으로 **청정실 판정하지 않는다** (2026-07-25, ADJ-001 과 같은 게이트).
+        #
+        #   주사제 시설에서 이 규칙이 38건을 잡았는데 전부 거짓이었다.
+        #   회의실, 엘리베이터가 '등급 B'로 clean 에 들어갔다. 그 B 는 도면이 아니라
+        #   우리가 제형에서 유추한 기본값이다(272방 중 160개). 우리 가정을 근거로
+        #   "여긴 청정실인데 갱의실 없이 복도와 이어졌다"고 우기는 셈이다.
+        #   근거 없는 관행을 법인 것처럼 판정하지 않는다는 철칙에 어긋난다.
+        if k is not None and r.grade_source == "product_default":
+            k = None                      # 기본값 등급은 청정 판정에 못 쓴다
         if k is not None:
             (clean if k >= clean_min else dirty).add(no)
             continue

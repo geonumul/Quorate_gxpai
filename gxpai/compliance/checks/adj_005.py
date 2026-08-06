@@ -37,13 +37,12 @@
 """
 from __future__ import annotations
 
+from ._grades import grade_ranks, missing_ranks
 from ._model import AdjPair, RoomView, load_adjacency, load_rooms
 from ._regime import AIRLOCK_WORDS as _AW
 from ._regime import is_airlock as _is_airlock
 
 AIRLOCK_WORDS = _AW
-DEFAULT_RANK = {"A": 5, "B": 4, "C": 3, "D": 2, "CNC": 1, "NC": 0}
-
 
 def is_airlock(name: str | None, words=AIRLOCK_WORDS) -> bool:
     """`무균 **충전실**` 은 '전실'을 품고 있지만 에어락이 아니다. _regime 이 걸러 준다."""
@@ -51,7 +50,10 @@ def is_airlock(name: str | None, words=AIRLOCK_WORDS) -> bool:
 
 
 def evaluate(adj: list[AdjPair], rooms: list[RoomView], cfg: dict) -> list[dict]:
-    rank = cfg.get("grade_rank") or DEFAULT_RANK
+    blocked = missing_ranks(cfg, "ADJ-005", "인터락 의무 검사")
+    if blocked:
+        return blocked
+    rank = grade_ranks(cfg)
     # 인터락이 **의무**가 되는 최저 등급 (기본 B - 조문은 "A등급과 B등급 구역")
     lock_min = int(cfg.get("interlock_min_rank", rank.get("B", 4)))
     words = cfg.get("airlock_words") or AIRLOCK_WORDS
@@ -80,7 +82,12 @@ def evaluate(adj: list[AdjPair], rooms: list[RoomView], cfg: dict) -> list[dict]
             o = p.b if p.a == no else (p.a if p.b == no else None)
             if not o or o not in view:
                 continue
-            g = view[o].grade
+            ov = view[o]
+            g = ov.grade
+            # 제형 기본값 등급으로 A/B 청정실 판정하지 않는다(ADJ-001/002 와 같은 게이트).
+            #   우리가 유추한 기본값을 근거로 "인터락 필수" 를 우기면 안 된다.
+            if g and ov.grade_source == "product_default":
+                g = None
             if g and rank.get(g, -1) >= lock_min:
                 high.append(o)
         if not high:

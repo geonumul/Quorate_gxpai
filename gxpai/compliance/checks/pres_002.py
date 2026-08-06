@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """PRES-002 - 차압 기준값 이탈 (major). **신규 구현 (2026-07-13).**
 
 가장 중요한 설계 판단: **절대 수치로 판정하면 안 된다.**
@@ -26,8 +25,7 @@
 """
 from __future__ import annotations
 
-from ._model import (AdjPair, PressureRel, RoomView, load_adjacency,
-                     load_pressure_rels, load_rooms)
+from ._model import AdjPair, PressureRel, RoomView, load_adjacency, load_pressure_rels, load_rooms
 from ._regime import NEUTRAL, is_corridor, resolve_regime
 
 
@@ -46,10 +44,22 @@ def evaluate(adj: list[AdjPair], rooms: list[RoomView], cfg: dict,
     # 자사 기준서: 등급이 다를 때 / 같을 때의 허용 차압 범위 [min, max]
     diff_range = cfg.get("diff_grade_pa")     # 예: [10, 15]
     same_range = cfg.get("same_grade_pa")     # 예: [5, 10]
+    # **하한만 주는 발주처가 있다.** 코루제약 URS 표4 - `동일 청정도 6 Pa 이상`.
+    #   범위가 아니라 하한이라 `[6, 무한]` 으로 바꿔 같은 판정기에 태운다.
+    #   `same_grade_equal_ok`(동압 정상)와 **정면으로 충돌**하므로 둘 다 주면
+    #   하한이 이긴다 - 발주처가 숫자를 준 쪽이 더 구체적이다
+    same_min = cfg.get("same_grade_min_pa")
+    if same_min is not None and same_range is None:
+        same_range = [float(same_min), float("inf")]
     statutory_min = cfg.get("statutory_min_pa")   # 고시 참고치(무균). 경고용
     overrides = cfg.get("regime_overrides", {}) or {}
     # 도면 설정값과 실제 차압의 허용오차(Pa). 설계 도면의 반올림, 표기 관행을 흡수한다.
     tol = cfg.get("setpoint_tolerance_pa", 5)
+    # 차압을 설정하는 최저 등급. 도면 범례가 "Grade D 이상 구역에만 설정"이라 한다.
+    #   프로파일이 등급명(`"D"`)으로 주면 rank 로 바꾼다. 없으면 범위 제한 없음(예전 동작).
+    rank = cfg.get("grade_rank") or {}
+    _floor_name = cfg.get("grade_floor")
+    grade_floor = rank.get(_floor_name) if _floor_name else None
 
     view = {r.room_no: r for r in rooms if r.room_no}
 
@@ -91,6 +101,11 @@ def evaluate(adj: list[AdjPair], rooms: list[RoomView], cfg: dict,
     #   (설계사가 정한 값 = 사실상의 자사 기준). 없을 때만 프로파일 범위로 폴백한다.
     metered: set[tuple[str, str]] | None = None
     setpoint: dict[tuple[str, str], float] = {}   # 구간 → 도면이 적어둔 목표 차압
+    # **하한은 목표값과 따로 담는다.** IOQ 차압 검증 서식이 `허용기준(Pa)이상` 이다.
+    #   한 칸에 담으면 `6Pa 이상` 구간이 실제 20Pa 일 때 "설정값 불일치" 로 찍힌다.
+    #   환기횟수에서 상한을 안 보는 것과 같은 이유다 - 넘는 것은 위반이 아니다.
+    floor_pa: dict[tuple[str, str], float] = {}
+    src: dict[tuple[str, str], str] = {}
     nospec: set[tuple[str, str]] = set()          # 'no차압' = 차압 기준이 없는 구간
     if rels is not None:
         metered = set()
@@ -100,8 +115,13 @@ def evaluate(adj: list[AdjPair], rooms: list[RoomView], cfg: dict,
             k = tuple(sorted((r.room_high_no, r.room_low_no)))
             metered.add(k)
             if r.setpoint_pa is not None:
-                # 같은 구간에 화살표가 둘이면 큰 쪽(엄격한 쪽)을 남긴다
-                setpoint[k] = max(setpoint.get(k, 0.0), r.setpoint_pa)
+                # 같은 구간에 값이 둘이면 큰 쪽(엄격한 쪽)을 남긴다
+                if r.setpoint_kind == "min":
+                    floor_pa[k] = max(floor_pa.get(k, 0.0), r.setpoint_pa)
+                else:
+                    setpoint[k] = max(setpoint.get(k, 0.0), r.setpoint_pa)
+                if r.source:
+                    src[k] = r.source
             elif r.layer and "NO차압" in r.layer.replace(" ", "").upper():
                 nospec.add(k)
 
@@ -140,6 +160,30 @@ def evaluate(adj: list[AdjPair], rooms: list[RoomView], cfg: dict,
 
         d = abs(ra.pressure_pa - rb.pressure_pa)
 
+        # ── ⓪ 발주처가 **하한**을 준 구간. `허용기준 6Pa 이상` (IOQ 차압 검증)
+        #    목표값보다 먼저 본다. 발주처가 직접 준 합격선이라 도면 레이어보다 강하다.
+        #    **넘는 것은 위반이 아니다.** 하한이지 목표가 아니다.
+        fp = floor_pa.get(key)
+        if fp is not None:
+            if d >= fp:
+                continue
+            out.append({
+                "severity": "major",
+                "rooms": [a, b],
+                "message": (f"차압 하한 미달: {a}({ra.pressure_pa:g}Pa) ↔ "
+                            f"{b}({rb.pressure_pa:g}Pa) = Δ{d:g}Pa 인데, "
+                            f"발주처 기준은 {fp:g}Pa 이상이다"),
+                "evidence": {"room_a": a, "pa_a": ra.pressure_pa,
+                             "room_b": b, "pa_b": rb.pressure_pa,
+                             "delta_pa": d, "하한_pa": fp,
+                             "출처": src.get(key, "-"),
+                             "근거": ("발주처 IOQ 차압 검증 서식의 `허용기준(Pa)이상`. "
+                                    "**하한이라 넘는 것은 위반이 아니다** - "
+                                    "도면 레이어의 목표값과 판정 방식이 다르다"),
+                             "판단": "발주처가 직접 준 합격선이라 확실하다"},
+            })
+            continue
+
         # ── ① 도면이 목표 차압을 적어뒀다면 그것이 기준이다 ──────────
         sp = setpoint.get(key)
         if sp is not None:
@@ -162,7 +206,31 @@ def evaluate(adj: list[AdjPair], rooms: list[RoomView], cfg: dict,
         # ── ② 설정값이 없으면 프로파일(사내 기준서) 범위로 폴백 ──────
         if not ra.grade or not rb.grade:
             continue
+        # 적용 범위: **Grade D 이상 구역에만 차압을 설정한다.**
+        #   개념설계 실간차압도 범례가 네 프로젝트에서 같은 문구를 쓴다
+        #   (1116 HK이노엔 / 1068 병원 첨단바이오 / 1089 항암치료연구센터 / 859 생물학적제제):
+        #     "실간차압 설정 구역: Grade D(At Rest) 이상 구역에만 설정
+        #      (CNC 이하는 필요시 자가기준 관리)"
+        #   그동안 전 방에 걸어서 CNC/NC 구간에도 기준을 들이댔다.
+        #   **①(도면 설정값)은 예외다** - 설계자가 그 구간에 값을 적었으면 관리 대상이다.
+        if grade_floor is not None:
+            fa, fb = rank.get(ra.grade), rank.get(rb.grade)
+            if fa is not None and fb is not None \
+                    and fa < grade_floor and fb < grade_floor:
+                continue
         same = ra.grade == rb.grade
+        # **동압(Δ0Pa)이 정상인 경우를 도면이 명시한다.**
+        #   979 병원 첨단세포치료제 / 920 세포치료제 차압 주기(문구 동일):
+        #     "기타 동일 청정도 내에서 구획하는 경우 **동압**으로 설정 가능
+        #      (예: AHU Zoning 등을 위하여 구획하는 경우, 청정도 비관리지역의 Pass Box 등)"
+        #   구획 사유가 GMP 가 아니라 AHU Zoning 이면 차압을 안 준다. 그게 설계다.
+        #   우리가 "인접인데 차압이 0" 을 위반으로 올리면 **거짓 위반**이 된다.
+        #   [주의] 사유를 도면에서 알 수 없다. 그래서 **프로파일이 켤 때만** 넘긴다.
+        #     기본값은 예전 동작(검사)이다 - 우리가 임의로 면제하지 않는다.
+        # 하한을 준 발주처면 동압 면제가 무효다. **숫자가 이긴다**
+        if (same and d == 0 and cfg.get("same_grade_equal_ok")
+                and cfg.get("same_grade_min_pa") is None):
+            continue
         rng = same_range if same else diff_range
         if rng is None:
             continue

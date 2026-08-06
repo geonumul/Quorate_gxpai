@@ -35,31 +35,73 @@ from gxpai.geometry.boundaries import (BARRIER_TYPES_DEFAULT,  # noqa: E402
                                        _GEOM_TYPES, _iter_wall_segments)
 
 
-def _doc(insunits: int | None):
+def _doc(insunits: int | None, span_mm: float = 60_000.0):
+    """단위 헤더와 **실제 도면 크기**를 따로 준다.
+
+    헤더는 거짓말한다. 참고도면 5장이 전부 `$INSUNITS=6`(미터)라고 적어 놨는데
+    실제 좌표는 밀리미터였다(도면 크기 61,529 도면단위 = 미터라면 61km 건물).
+    """
     d = ezdxf.new("R2010")
     if insunits is not None:
         d.header["$INSUNITS"] = insunits
+    msp = d.modelspace()
+    for i in range(8):                      # _drawing_span 이 잴 선분
+        msp.add_line((0, i * 10), (span_mm, i * 10))
     return d
 
 
 # ── 단위계 ───────────────────────────────────────────────────────
 def test_밀리미터는_통과한다():
-    assert check_units(_doc(4), "a.dxf") is None
+    assert check_units(_doc(4, span_mm=60_000), "a.dxf") is None
 
 
 @pytest.mark.parametrize("code,말", [(6, "미터"), (1, "인치"), (2, "피트"), (5, "센티미터")])
-def test_mm이_아니면_경고한다(code, 말):
+def test_헤더가_mm이_아니면_경고한다(code, 말):
     """미터 도면은 방 경계가 통째로 뭉치거나 면적이 백만 배가 된다.
     예외가 안 나므로 **경고하지 않으면 아무도 모른다.**"""
-    w = check_units(_doc(code), "a.dxf")
+    w = check_units(_doc(code, span_mm=60_000), "a.dxf")
     assert w is not None, f"$INSUNITS={code}({말}) 인데 경고가 없다 - 조용히 틀린다"
     assert 말 in w
 
 
-def test_단위_미지정은_막지_않되_알린다():
-    """INSUNITS=0('단위 없음')은 드물지 않다. 막으면 멀쩡한 도면을 거부한다.
-    → 통과시키되 **경고는 남긴다**(좌표 크기로 상식성을 따로 확인하라)."""
-    w = check_units(_doc(0), "a.dxf")
+def test_헤더가_거짓말해도_좌표를_보고_판단한다():
+    """참고도면 5장이 전부 `$INSUNITS=6`(미터)라고 적어 놨다.
+    그대로 믿고 경고를 냈다. 그런데 도면 크기가 61,529 도면단위다.
+    **미터라면 61km 짜리 건물**이다. 말이 안 된다. mm 로 보면 62m - 딱 맞는다.
+
+    헤더는 거짓말한다. CAD 사용자가 안 건드리거나 잘못 설정한 채로 둔다.
+    좌표를 재서 교차검증해야 한다. **거짓 경고를 내면 진짜 경고도 무시당한다.**
+    """
+    w = check_units(_doc(6, span_mm=61_529), "ref.dxf")
+    assert w is not None
+    assert "실제로는 밀리미터" in w, "헤더만 믿고 있다"
+    assert "그대로 mm 로 처리한다" in w, "우리가 어떻게 처리하는지 안 밝혔다"
+
+
+def test_진짜_미터_도면은_제대로_경고한다():
+    """좌표까지 미터면(도면 크기 62 도면단위) 진짜 미터 도면이다.
+    이건 그냥 두면 안 된다."""
+    w = check_units(_doc(6, span_mm=62), "real_m.dxf")
+    assert w is not None
+    assert "1000배 어긋난다" in w or "mm 로 변환해" in w
+    assert "실제로는 밀리미터" not in w
+
+
+def test_헤더가_mm인데_좌표가_너무_작으면_짚어준다():
+    """헤더는 mm 라는데 도면 크기가 62 도면단위면 6cm 짜리 건물이다."""
+    w = check_units(_doc(4, span_mm=62), "tiny.dxf")
+    assert w is not None and "좌표를 확인하라" in w
+
+
+def test_단위_미지정이고_좌표가_mm이면_그렇게_말한다():
+    """INSUNITS=0('단위 없음')은 드물지 않다. 좌표가 mm 로 보이면 그렇게 알린다."""
+    w = check_units(_doc(0, span_mm=60_000), "a.dxf")
+    assert w is not None and "실제로는 밀리미터" in w
+
+
+def test_단위도_좌표도_모르면_막지_않되_알린다():
+    """막으면 멀쩡한 도면을 거부한다. 통과시키되 경고는 남긴다."""
+    w = check_units(_doc(0, span_mm=62), "a.dxf")
     assert w is not None and "지정되지" in w
 
 
@@ -241,3 +283,40 @@ def test_거울반사된_문도_90도로_읽힌다():
     assert _door_sweep(_door_doc(1.0)) == [90]
     assert _door_sweep(_door_doc(-1.0)) == [90], \
         "거울반사된 문이 270° 로 뒤집혔다 - 반대편 부채꼴을 검사하게 된다"
+
+
+# ── 문짝 선(leaf) 검출 - 스윙 호도 문 블록도 없는 도면(11_HACCP) ──────
+def test_문짝선을_개구부_스팬으로_잡는다():
+    """11_HACCP 은 문을 스윙 호가 아니라 **문짝 선**으로만 그린다(문 블록도 0).
+
+    실측: 문짝 선 84개 중 54개가 **양끝 다 벽(문설주)에 닿는다** = 닫힌 문이
+    개구부를 가로지른다. 그 선이 곧 개구부 스팬이다. iter_door_block_spans 와
+    같은 '양끝 벽 근접' 기준으로 인정한다. leaf_mm 를 줘야 켜진다(opt-in).
+    """
+    import numpy as np
+
+    from gxpai.geometry.door_barriers import iter_door_leaf_lines, door_barriers
+
+    doc = ezdxf.new("R2010")
+    doc.layers.add("DOOR")
+    # 900mm 문짝 선 하나(개구부를 가로지름)
+    doc.modelspace().add_line((1000, 0), (1900, 0), dxfattribs={"layer": "DOOR"})
+    # 문짝 아닌 짧은 선(300mm)과 긴 선(3000mm)은 안 잡혀야 한다
+    doc.modelspace().add_line((0, 500), (300, 500), dxfattribs={"layer": "DOOR"})
+    doc.modelspace().add_line((0, 900), (3000, 900), dxfattribs={"layer": "DOOR"})
+
+    leaves = list(iter_door_leaf_lines(doc, ["DOOR"], 700, 1200))
+    assert len(leaves) == 1, "900mm 문짝만 잡고 300/3000mm 는 걸러야 한다"
+
+    # 두 문설주(벽)를 문짝 양끝에 두면 개구부 스팬으로 인정된다.
+    cell = 60.0
+    walls = np.zeros((40, 60), dtype=np.uint8)
+    # 문짝 양끝 격자 둘레에 벽 픽셀을 깐다(x=1000→col16, x=1900→col31, y=0→row0)
+    walls[0:6, 14:18] = 1
+    walls[0:6, 30:34] = 1
+    segs = door_barriers(doc, ["DOOR"], walls, 0, 0, cell, leaf_mm=(700, 1200))
+    assert (1000.0, 0.0, 1900.0, 0.0) in segs, \
+        "양끝이 벽에 닿는 문짝 선은 개구부 스팬으로 나와야 한다"
+
+    # leaf_mm 를 안 주면(기본) 문짝 경로는 꺼져 있다 - 기존 도면 무영향
+    assert door_barriers(doc, ["DOOR"], walls, 0, 0, cell) == []

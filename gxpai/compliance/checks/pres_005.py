@@ -35,13 +35,15 @@
 """
 from __future__ import annotations
 
+from ._grades import grade_ranks, missing_ranks
 from ._model import PressureRel, RoomView, load_pressure_rels, load_rooms
-
-DEFAULT_RANK = {"A": 5, "B": 4, "C": 3, "D": 2, "CNC": 1, "NC": 0}
 
 
 def evaluate(rels: list[PressureRel], rooms: list[RoomView], cfg: dict) -> list[dict]:
-    rank = cfg.get("grade_rank") or DEFAULT_RANK
+    blocked = missing_ranks(cfg, "PRES-005", "청정실 차압 검사")
+    if blocked:
+        return blocked
+    rank = grade_ranks(cfg)
     # 이 등급 이상이면 조문이 말하는 '청정실'이다 (기본 D)
     clean_min = int(cfg.get("clean_min_rank", rank.get("D", 2)))
 

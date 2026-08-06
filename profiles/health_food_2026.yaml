@@ -1,0 +1,95 @@
+# health_food_2026.yaml - 10_건강기능식품 GMP 시설. 신규 (2026-07-26)
+#
+# ★건강기능식품법 시행규칙 별표1 대상(HEALTH_FOOD). 의약품 고시가 아니다.
+#   판정 규칙: HF-001(청정구역 <-> 일반구역 벽 분리) + ANY 규칙 + LBL 정합성.
+#   단 HF-001 은 현재 draft/disabled 라 **dry-run(preview_rules)만** 한다.
+#
+# 구조(직접 확인):
+#   방 코드 = **[구역문자][3자리]**. 접두 A/U/F/R(구역) + 3자리. TEX 레이어. 158개 유일.
+#   방 이름은 **A-TEXT-depoint** 레이어(코드와 다른 레이어): "분리-CR"(청정실),
+#     "비품실", "가스보관소", "창고", "랩핑" ... 근접도로 코드에 붙는다.
+#   벽은 대부분 **중심선(CEN)** 으로 그려져 있다(11 과 같은 교훈). + 클린룸 판넬(50).
+#   문은 **호(ARC) 기반**이 풍부하다(*DOOR 2159개). 11(21개)과 달리 문검출이 된다.
+#     -> HF-001(문/벽 인접 기반)을 dry-run 할 수 있는 세트다.
+profile_id: health_food_2026
+profile_version: "1"
+description: "건강기능식품 GMP. 코드 [구역][3자리](A105). 이름은 A-TEXT-depoint. 벽=CEN."
+
+# 층: 코드에 층 자리가 불확실하다(A/U/F/R 은 구역). 잠정으로 숫자 첫자리를 층으로 본다.
+#   ⚠추정이다. HF-001(인접 기반)은 층이 없어도 돈다. 발주처 확인 대상.
+floors:
+  "1": 1F
+  "2": 2F
+  "3": 3F
+  "4": 4F
+
+label_entity_types: [TEXT, MTEXT]
+
+floorplan:
+  # 코드는 TEX, 이름은 A-TEXT-depoint. 둘 다 넣어 레이어 간 근접 매칭.
+  room_layers: ["TEX", "A-TEXT-depoint"]
+  # 코드: 구역문자 + 3자리(A105, U102, F.., R..).
+  room_no_regex: '^([AUFR]\d{3})$'
+  bare_no_regex: '^[AUFR]\d{3}$'
+  # 층 자리 추정: 문자 다음 첫 숫자(A**1**05). ⚠불확실, 발주처 확인.
+  floor_char_index: 1
+  max_match_dist_mm: 4000
+  # 이름이 코드 위에 온다(130 vs 22).
+  name_side: above
+  name_above_max_mm: 2500
+  name_above_penalty: 1500
+  name_exclude_regex: '^([0-9,]{2,7}|[XY][0-9]{1,2})$'
+  skip_names: [UP, DN, "-"]
+  title_attrib_tag: "도면명"
+  multiline_merge:
+    max_dy_mm: 800
+    max_dx_mm: 1200
+
+grades:
+  # 건기식은 A/B/C/D 등급이 아니라 청정/일반 구역이다. 인라인 등급은 거의 없다.
+  layers: ["TEX", "A-TEXT-depoint"]
+
+# ★7장이 1.1km 폭으로 늘어서 있고 stray 기하(테두리/상세)가 멀리 뻗어, 경계 격자가
+#   과대해진다(69535x34346, build 거부). 방은 전부 X 186624..810853 에 있으므로
+#   그 영역으로 클립한다. 방을 다 포함하고 stray 만 잘라낸다.
+sheet:
+  bbox: [180000, 8000, 815000, 110000]
+
+boundaries:
+  # ⚠경계 튜닝 미완(초안). 실측: bbox 클립 후 32.3%(51/158). 방들이 한 덩어리로
+  #   뭉친다(34555㎡) - 벽에 체계적 누수가 있다. CEN 변형/큰 close_gap 을 더해도
+  #   32% 에서 안 움직였다(11 은 CEN 으로 87% 였는데 10 은 다르다). 벽이 실제로
+  #   어느 레이어에 완결적으로 있는지 tune_boundary 로 파야 한다(주사제처럼 반복).
+  #   문은 호(*DOOR 2159개)가 풍부하나, 벽이 안 닫히면 door_adjacency 가 0 이라
+  #   HF-001 dry-run 은 경계 튜닝 후에야 유효하다.
+  # ★벽은 대부분 중심선(CEN). 11 에서 배운 교훈. 실측 후 커버리지로 확인한다.
+  wall_layers:
+    - "*CEN"             # 중심선 = 실제 벽선(주력, 28097m)
+    - "*CENTER"
+    - "*CEN1"
+    - "*CEN2"
+    - "*Center-1"
+    - "*클린룸 판넬(50)"  # 클린룸 판넬벽
+    - "*panel"
+    - "*C-WAL"
+    - "*B-WAL"
+    - "*석고보드2겹"
+    - "*COL"
+    - "*STAIR"
+  door_layers:
+    - "*DOOR"
+    - "*c-door"
+  door_barrier_max_mm: 5000
+  seal_doors: true
+  cell_mm: 60
+  close_gap_mm: 300
+  adj_gap_mm: 300
+  min_area_m2: 0.5
+  max_area_m2: 600
+
+# TEMP 레이어(22762m)는 임시선이다. 벽에 넣지 않는다([[wrong-layer-trap]]).
+label_exclude_blocks: "기둥"
+
+# 건강기능식품법 대상. HF-001(청정<->일반 구역 분리) + ANY 규칙 + LBL.
+product_type: 건강기능식품
+grade_zones: {}

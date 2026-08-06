@@ -64,6 +64,10 @@ class BoundaryResult:
     #   낮은데도 문 인접을 쓰면 ADJ-001 이 "문이 없으니 위반 아님"으로
     #   **진짜 위반을 숨긴다.** 불완전한 문 데이터는 없느니만 못하다.
     door_coverage: float = 0.0
+    # 문 선분을 방 쌍으로 **못 이은** 사유별 개수. 목표는 전부 0 이다.
+    #   숫자 하나(door_coverage)만 보면 왜 빠졌는지 모른 채 임계값만 만지게 된다.
+    door_drop: "collections.Counter" = field(default_factory=lambda: __import__("collections").Counter())
+    door_seg_count: int = 0
     cell_mm: float = 50.0
     failed: list[str] = field(default_factory=list)
     # 장벽으로 태우지 **못한** 기하 타입과 개수(벽/문 레이어 위에서).
@@ -123,6 +127,39 @@ _GEOM_TYPES = ("LINE", "LWPOLYLINE", "ARC", "POLYLINE", "CIRCLE", "SPLINE", "ELL
 BARRIER_TYPES_DEFAULT = ("LINE", "LWPOLYLINE", "ARC", "POLYLINE")
 
 
+def _seal_perimeter(walls, lab, cell, room_pts, neck_mm):
+    """바깥 덩어리의 좁은 목(정문)을 막은 **새 라벨 격자**를 돌려준다.
+
+    walls   : 벽 격자(1=벽). 원본은 안 건드린다.
+    lab     : 봉인 전 라벨.
+    room_pts: 방 라벨 격자좌표 (py, px) 목록.
+    neck_mm : 이보다 좁은 목을 정문으로 보고 끊는다.
+
+    방식: 가장 큰 자유 덩어리(바깥)를 커널 opening 해 좁은 목을 지운다.
+    지워진 부분(neck) 중 **방 라벨이 든 목은 막지 않는다** - 그건 방이지 정문이 아니다.
+    """
+    sizes = ndimage.sum(np.ones_like(lab), lab, range(1, int(lab.max()) + 1)) \
+        if lab.max() > 0 else np.array([])
+    if not sizes.size:
+        return None
+    outside = (lab == (int(np.argmax(sizes)) + 1))
+    r = max(1, int(round(neck_mm / cell)))
+    st = np.ones((2 * r + 1, 2 * r + 1), dtype=bool)
+    opened = ndimage.binary_opening(outside, structure=st)
+    neck = outside & ~opened
+    if not neck.any():
+        return None
+    necklab, _ = ndimage.label(neck)
+    h, w = walls.shape
+    has_label = {int(necklab[py, px]) for py, px in room_pts
+                 if 0 <= py < h and 0 <= px < w and necklab[py, px] > 0}
+    seal = neck & ~np.isin(necklab, list(has_label)) if has_label else neck
+    w2 = walls.copy()
+    w2[seal] = 1
+    lab2, _ = ndimage.label(w2 == 0)
+    return lab2
+
+
 def _iter_wall_segments(doc, layers: list[str], max_depth: int = 5,
                         skip_blocks: list[str] | None = None,
                         barrier_types: tuple[str, ...] = BARRIER_TYPES_DEFAULT,
@@ -150,6 +187,16 @@ def _iter_wall_segments(doc, layers: list[str], max_depth: int = 5,
     #   참고도면에서는 문제되지 않았다(51/51). 안 되는 도면이 나오면 그때 걸러낸다.
     #   **어느 쪽이든 결과를 방 개수로 확인하고 쓴다. 짐작으로 정하지 않는다.**
     all_layers = "*" in want
+    # `*하니컴패널` 처럼 **`*` 로 시작하고 뒤가 더 있는 항목은 접미사 매칭**이다. (opt-in)
+    #
+    #   08_의료기기_C 는 벽이 **층별 XREF** 블록 안에 있어 실효 레이어명이
+    #   'A-지상2층 평면도$0$하니컴패널' 처럼 층 접두가 붙는다. 층마다 이름이 달라
+    #   벽 하나를 잡으려면 4~6개 변형을 다 나열해야 한다. 새 층 블록이 생기면 또 샌다.
+    #   접미사('*하니컴패널') 하나로 층 전체를 잡는다. 07_B 도 같은 XREF 구조다.
+    #   기존 프로파일은 `*` 로 시작하는 항목이 (전체를 뜻하는) 단독 `*` 뿐이라 무영향.
+    suffixes = tuple(w[1:] for w in want if len(w) > 1 and w.startswith("*"))
+    # 단독 `*` 는 위 all_layers 로 이미 처리했으니 접미사 목록에선 뺀다.
+    want = {w for w in want if not (w.startswith("*"))}
     # 프로파일 문법 불일치를 흡수한다(정규식, 부분문자열 둘 다 받는다).
     from ..ingest.blockwalk import block_skipper
     skip = block_skipper(skip_blocks)
@@ -158,8 +205,10 @@ def _iter_wall_segments(doc, layers: list[str], max_depth: int = 5,
         unsupported = {}
 
     def emit(e, mat, lay):
-        if not all_layers and lay.lower() not in want:
-            return
+        if not all_layers:
+            ll = lay.lower()
+            if ll not in want and not (suffixes and ll.endswith(suffixes)):
+                return
         t = e.dxftype()
         if t not in barrier_types:
             # **조용히 버리지 않는다.** 무엇을 못 다뤘는지 세어서 호출자에게 알린다.
@@ -373,22 +422,83 @@ def build(doc, rooms: list[dict], profile: dict) -> BoundaryResult:
     # 프로파일이 장벽 타입을 덮어쓸 수 있다(사무소마다 벽을 그리는 타입이 다르다).
     bt = tuple(cfg.get("barrier_types") or BARRIER_TYPES_DEFAULT)
     unsupported: dict[str, int] = {}
-    segs = list(_iter_wall_segments(doc, list(wall_layers) + list(door_layers),
+    segs = list(_iter_wall_segments(doc, list(wall_layers),
                                     skip_blocks=cfg.get("skip_blocks"),
                                     barrier_types=bt, unsupported=unsupported))
+
+    # 문 레이어는 **길이 상한을 걸어서** 태운다 (2026-07-24).
+    #
+    # 문 레이어에 문만 있는 게 아니다. 주사제 도면의 `CENTER` 는 문 스윙 호를 268개
+    # 갖고 있어서 문 레이어에 넣었는데, **중심선도 890개** 들어 있었다.
+    # 그 중심선의 길이 중앙값이 **94.5m**, 최대 126m 다.
+    #
+    # 그걸 장벽으로 태우니 건물이 격자로 썰렸다. 복도가 28㎡ 로 조각나고
+    # 거기 붙은 문 27개가 '한쪽이 방이 아님' 으로 버려졌다.
+    # 방 개수는 232 -> 256 으로 늘어서 **좋아진 것처럼 보였다.**
+    #
+    # **문 장벽이 94m 일 수는 없다.** 문은 넓어야 3m 다.
+    door_max = float(cfg.get("door_barrier_max_mm", 5000))
+    for sg in _iter_wall_segments(doc, list(door_layers),
+                                  skip_blocks=cfg.get("skip_blocks"),
+                                  barrier_types=bt, unsupported=unsupported):
+        if math.hypot(sg[2] - sg[0], sg[3] - sg[1]) <= door_max:
+            segs.append(sg)
     pts = [(r["plan_x"], r["plan_y"]) for r in rooms
            if r.get("plan_x") is not None and r.get("plan_y") is not None]
+
+    # ★sheet.bbox 를 여기에도 적용한다 (2026-07-24)
+    #
+    # 한 파일에 평면도가 여러 벌이면 격자가 도면 전체를 덮는다. 주사제 도면에서
+    # 612m x 295m 짜리 격자가 깔렸고 벌 다섯 개의 벽이 한 판에 섞였다.
+    # 결과는 **경계 0건**이었다. 방이 하나의 거대 덩어리로 뭉쳐 면적 상한에 걸려
+    # 전부 버려진 것이다.
+    #
+    # 라벨만 걸러선 소용없다. 라벨은 상자 안이어도 **벽은 바깥에서 계속 들어온다.**
+    # 추출기마다 따로 거르지 말고 **같은 거르개를 쓰라**는 교훈을 여기서 또 배웠다.
+    from ..ingest.sheet_split import in_bbox
+    keep = in_bbox(profile)
+    if (profile.get("sheet") or {}).get("bbox"):
+        # **양 끝이 다 상자 안**인 선분만 남긴다.
+        #
+        # 처음엔 '한쪽만 걸쳐도 살린다'로 했다. 상자 경계를 걸친 벽을 버리면 구멍이
+        # 생길까 봐서였다. 그런데 상자를 건물보다 넉넉히 잡으면 **진짜 벽은 상자를
+        # 가로지르지 않는다.** 가로지르는 것은 다른 벌에서 뻗어 온 선, 치수선, 지시선이다.
+        #
+        # 그걸 살려 뒀더니 남의 선분이 **복도를 가로질러 잘랐다.**
+        # 200㎡ 넘는 방(복도) 2개가 0개가 되고, 거기 붙은 문 27개가
+        # '한쪽이 방이 아님'으로 버려졌다(탈의실2, 갱의실2, 방풍실2 ...).
+        # 방 개수만 보면 232 -> 256 으로 좋아진 것처럼 보였다. **문을 같이 안 봤으면 놓쳤다.**
+        segs = [s for s in segs if keep(s[0], s[1]) and keep(s[2], s[3])]
+        pts = [p for p in pts if keep(p[0], p[1])]
     if not segs or not pts:
         return BoundaryResult(cell_mm=cell,
                               unsupported_types=unsupported,
                               failed=["벽 선분 없음" if not segs else "방 라벨 좌표 없음"])
 
-    xs = [s[0] for s in segs] + [s[2] for s in segs] + [p[0] for p in pts]
-    ys = [s[1] for s in segs] + [s[3] for s in segs] + [p[1] for p in pts]
-    pad = cell * 4
-    minx, miny = min(xs) - pad, min(ys) - pad
-    w = int((max(xs) + pad - minx) / cell) + 1
-    h = int((max(ys) + pad - miny) / cell) + 1
+    box = (profile.get("sheet") or {}).get("bbox")
+    if box:
+        # ★상자를 정했으면 **격자도 상자에 맞춘다** (2026-07-24)
+        #
+        # 상자에 한쪽 끝만 걸친 벽 선분을 살려 두면 격자가 그만큼 커진다.
+        # 주사제 도면에서 상자는 286m x 78m 인데 격자가 **411m x 81m** 로 잡혔다.
+        # 늘어난 125m 는 벽이 거의 없는 빈 땅이고, 상자 가장자리에 닿는 방은
+        # 전부 그리로 새어 나간다. 실제로 자유공간의 70%(23,324㎡)가 한 덩어리였다.
+        #
+        # 상자 밖은 **다른 시트 사본**이지 실제 건물 공간이 아니다.
+        # 그러니 테두리를 막는 것이 맞다 - 없는 벽을 지어내는 것이 아니라
+        # "여기부터는 이 도면이 아니다"를 표시하는 것이다.
+        bx0, by0, bx1, by1 = (float(v) for v in box)
+        pad = cell * 4
+        minx, miny = bx0 - pad, by0 - pad
+        w = int((bx1 + pad - minx) / cell) + 1
+        h = int((by1 + pad - miny) / cell) + 1
+    else:
+        xs = [s[0] for s in segs] + [s[2] for s in segs] + [p[0] for p in pts]
+        ys = [s[1] for s in segs] + [s[3] for s in segs] + [p[1] for p in pts]
+        pad = cell * 4
+        minx, miny = min(xs) - pad, min(ys) - pad
+        w = int((max(xs) + pad - minx) / cell) + 1
+        h = int((max(ys) + pad - miny) / cell) + 1
     if w * h > 80_000_000:           # 안전장치: 격자가 너무 크면 해상도를 낮추라고 알린다
         return BoundaryResult(cell_mm=cell,
                               failed=[f"격자 과대({w}x{h}). cell_mm 을 키우세요"])
@@ -397,6 +507,12 @@ def build(doc, rooms: list[dict], profile: dict) -> BoundaryResult:
     def gy(y: float) -> int: return int((y - miny) / cell)
 
     walls = np.zeros((h, w), dtype=np.uint8)
+    if box:
+        # 테두리를 벽으로 막는다. 상자 밖으로 새는 길을 끊는다.
+        walls[0, :] = 1
+        walls[-1, :] = 1
+        walls[:, 0] = 1
+        walls[:, -1] = 1
     for x0, y0, x1, y1 in segs:
         _draw_line(walls, gx(x0), gy(y0), gx(x1), gy(y1))
 
@@ -412,7 +528,10 @@ def build(doc, rooms: list[dict], profile: dict) -> BoundaryResult:
     door_segs: list[tuple[float, float, float, float]] = []
     if door_layers and cfg.get("seal_doors", True):
         from .door_barriers import door_barriers
-        door_segs = door_barriers(doc, list(door_layers), walls, minx, miny, cell)
+        _leaf = cfg.get("door_leaf_mm")
+        door_segs = door_barriers(doc, list(door_layers), walls, minx, miny, cell,
+                                  cfg.get("door_block_regex"),
+                                  leaf_mm=tuple(_leaf) if _leaf else None)
         for x0, y0, x1, y1 in door_segs:
             _draw_line(walls, gx(x0), gy(y0), gx(x1), gy(y1))
 
@@ -425,12 +544,59 @@ def build(doc, rooms: list[dict], profile: dict) -> BoundaryResult:
     lab, _n = ndimage.label(walls == 0)      # 벽으로 나뉜 자유공간 덩어리
     cell_m2 = (cell / 1000.0) ** 2
 
+    # ── 외곽선 봉인 (opt-in: seal_perimeter) ────────────────────────
+    # 방풍실(건물 정문 전실)은 설계상 바깥으로 열려 있다. 그래서 로비, 화장실이
+    # 정문을 거쳐 바깥과 이어져 하나의 거대 덩어리(26,204㎡)가 되고 전부 실패한다.
+    #
+    # 바깥 덩어리를 **정문 폭보다 큰 커널로 opening** 해 좁은 정문 목을 끊는다.
+    # 그러면 내부 오픈 홀이 바깥과 분리돼 유한 면적이 된다(로비 26,204 -> 81㎡).
+    # 없는 벽을 지어내는 게 아니라 '건물 밖으로 나가는 좁은 목'을 막는 것이다.
+    #
+    # **단조 보장**: 봉인은 방을 추가만 하고 절대 잃지 않는다(아래 판정 루프에서
+    # 봉인 전/후 중 유효한 쪽을 쓴다). opening 이 E/V 샤프트 같은 좁은 방을
+    # 침식해도, 그 방은 봉인 전 격자에서 살아남으므로 결과가 나빠지지 않는다.
+    #
+    # **기본은 꺼짐.** 다른 시설, 기준 시설에 영향이 없다. 오픈 홀이 문제인
+    # 시설에서만 프로파일에 seal_perimeter: true 로 켠다.
+    lab_sealed = None
+    if cfg.get("seal_perimeter"):
+        room_pts = [(gy(r["plan_y"]), gx(r["plan_x"])) for r in rooms
+                    if r.get("plan_x") is not None
+                    and 0 <= gx(r["plan_x"]) < w and 0 <= gy(r["plan_y"]) < h]
+        lab_sealed = _seal_perimeter(
+            walls, lab, cell, room_pts,
+            float(cfg.get("seal_neck_mm", 1500)))
+
     # 버려진 기하 타입을 **성공 경로에도** 실어 보낸다.
     #   처음엔 실패 경로(벽 0개)에만 배선해서, 정상 실행에선 계속 0 으로 보였다 -
     #   벽 레이어 위에 실제로 54개(ELLIPSE 32, POLYLINE 22)가 버려지고 있는데도.
     #   **경고를 만들어 놓고 정작 그 경고가 안 뜨는 경로에 뒀다.** 측정하다 잡았다.
     res = BoundaryResult(cell_mm=cell, unsupported_types=unsupported)
     owner: dict[int, str] = {}
+
+    # 각 자유공간 덩어리에 **방 라벨이 몇 개** 들어 있나 미리 센다.
+    #
+    #   면적이 max_area 를 넘어도, 라벨이 **하나뿐**이면 그건 벽이 닫힌 **진짜 큰 방**이다
+    #   (원자재 보관소 865㎡, 공조실 785㎡, 대표이사실 222평=734㎡ 등 실측 6건).
+    #   라벨이 **여럿**이면 여러 방이 뭉친 것(벽이 안 닫힘)이다.
+    #
+    #   단, **바깥 덩어리**(건물 밖으로 샌 것)는 라벨이 하나만 걸쳐 있어도 누수다.
+    #   바깥 덩어리는 늘 압도적으로 크므로(실측 12,464㎡) 그 크기로 가른다.
+    lbl_count: dict[int, int] = {}
+    for _r in rooms:
+        if not _r.get("room_no") or _r.get("plan_x") is None:
+            continue
+        _cx, _cy = gx(_r["plan_x"]), gy(_r["plan_y"])
+        if 0 <= _cx < w and 0 <= _cy < h:
+            _lid = int(lab[_cy, _cx])
+            if _lid:
+                lbl_count[_lid] = lbl_count.get(_lid, 0) + 1
+    # 바깥 덩어리 = 자유공간 중 가장 큰 것. 라벨 1개 예외를 여기엔 적용하지 않는다.
+    _sizes = ndimage.sum(np.ones_like(lab), lab, range(1, int(lab.max()) + 1)) \
+        if lab.max() > 0 else np.array([])
+    _outside = (int(np.argmax(_sizes)) + 1) if _sizes.size else -1
+    # '진짜 큰 방' 으로 인정할 상한(㎡). 이보다 크면 라벨이 하나여도 누수로 본다.
+    big_room_cap = float(cfg.get("big_room_max_m2", 1500))
 
     for r in rooms:
         no = r.get("room_no")
@@ -447,7 +613,23 @@ def build(doc, rooms: list[dict], profile: dict) -> BoundaryResult:
         raw = int(lab[cy, cx])
         if raw and float((lab == raw).sum()) * cell_m2 > max_area:
             a = float((lab == raw).sum()) * cell_m2
-            res.failed.append(f"{no}: 벽이 안 닫힘(면적 {a:.0f}㎡ > {max_area:.0f})")
+            # 라벨이 하나뿐이고, 바깥 덩어리가 아니고, '진짜 큰 방' 상한 안이면
+            # **벽이 닫힌 큰 방**으로 인정한다. 여러 방이 뭉친 게 아니다.
+            if (lbl_count.get(raw, 0) == 1 and raw != _outside and a <= big_room_cap):
+                # 벽이 닫힌 진짜 큰 방. _seed, 아래 max_area 재검사를 건너뛰고 바로 등록한다.
+                if raw in owner:
+                    res.failed.append(f"{no}: {owner[raw]} 와 같은 공간으로 판정됨")
+                    continue
+                owner[raw] = no
+                res.rooms.append(RoomRegion(
+                    room_no=no, area_m2=round(a, 2),
+                    polygon=_contour(lab == raw, minx, miny, cell), mask_id=raw))
+                continue
+            why = ("여러 방이 뭉침" if lbl_count.get(raw, 0) > 1
+                   else "건물 바깥과 통함" if raw == _outside
+                   else f"단일 방치고 과대(>{big_room_cap:.0f}㎡)")
+            res.failed.append(
+                f"{no}: 벽이 안 닫힘(면적 {a:.0f}㎡ > {max_area:.0f}, {why})")
             continue
 
         # 라벨 점이 '갇혀' 있을 수 있다. 실제 도면에서 겪은 두 경우:
@@ -479,6 +661,58 @@ def build(doc, rooms: list[dict], profile: dict) -> BoundaryResult:
                                     polygon=_contour(mask, minx, miny, cell),
                                     mask_id=lid))
 
+    # ── 외곽선 봉인 사후 패스 (단조: 실패한 방만 본다. 통과한 방은 안 건드린다) ──
+    #
+    # 위 판정은 **봉인 안 한 격자**(lab)로 했다. 통과한 방은 그대로 둔다 - 회귀 0.
+    # 실패한 방(로비, 화장실처럼 바깥과 통한 것)만 **봉인 격자**(lab_sealed)로 다시
+    # 본다. 봉인 격자에서 닫히면 rooms 로 옮긴다. 봉인이 침식한 E/V 샤프트는 이미
+    # 위에서 통과했으므로 여기서 손대지 않는다 -> 방을 잃을 수 없다.
+    if lab_sealed is not None and res.failed:
+        s_sizes = ndimage.sum(np.ones_like(lab_sealed), lab_sealed,
+                              range(1, int(lab_sealed.max()) + 1)) \
+            if lab_sealed.max() > 0 else np.array([])
+        s_out = (int(np.argmax(s_sizes)) + 1) if s_sizes.size else -1
+        s_lblc: dict[int, int] = {}
+        for r in rooms:
+            if r.get("plan_x") is None:
+                continue
+            cx, cy = gx(r["plan_x"]), gy(r["plan_y"])
+            if 0 <= cx < w and 0 <= cy < h:
+                sl = int(lab_sealed[cy, cx])
+                if sl:
+                    s_lblc[sl] = s_lblc.get(sl, 0) + 1
+        # s_owner 는 **봉인격자 sid** 기준으로 새로 센다. 기존 통과 방의 mask_id 는
+        # 원본 lab 기준이라 봉인격자 sid 와 섞으면 안 된다(로비를 못 살린 버그였다).
+        s_owner: dict[int, str] = {}
+        by_no = {r.get("room_no"): r for r in rooms if r.get("room_no")}
+        still_failed: list[str] = []
+        for f in res.failed:
+            no = f.split(":")[0]
+            r = by_no.get(no)
+            if r is None or r.get("plan_x") is None:
+                still_failed.append(f)
+                continue
+            cx, cy = gx(r["plan_x"]), gy(r["plan_y"])
+            sid = int(lab_sealed[cy, cx]) if 0 <= cx < w and 0 <= cy < h else 0
+            if not sid or sid == s_out or sid in s_owner:
+                still_failed.append(f)
+                continue
+            a = float((lab_sealed == sid).sum()) * cell_m2
+            # 봉인 뒤에도 여러 방이 뭉쳤거나(라벨>1) 과대하면 인정하지 않는다.
+            if a < min_area or a > big_room_cap or s_lblc.get(sid, 0) != 1:
+                still_failed.append(f)
+                continue
+            s_owner[sid] = no
+            # ★mask_id 를 **음수**로 준다. 인접은 원본 lab(봉인 안 함)으로 계산하므로,
+            #   봉인 격자의 sid 를 그대로 두면 원본 lab 의 엉뚱한 덩어리와 겹쳐 인접이
+            #   틀어진다. 음수면 `lab == mask_id` 가 늘 비어 인접에서 안전하게 빠진다.
+            #   면적, 폴리곤은 정확하다(완결성에 필요한 건 그것). 봉인으로 살린 방은
+            #   대부분 비-GMP 후생실이라 인접이 덜 중요하다.
+            res.rooms.append(RoomRegion(
+                room_no=no, area_m2=round(a, 2),
+                polygon=_contour(lab_sealed == sid, minx, miny, cell), mask_id=-sid))
+        res.failed = still_failed
+
     # ── 인접: 각 방 영역을 **벽 두께만큼** 팽창시켜 다른 방과 닿는지 본다 ──
     # `close_gap` 과 **분리된 파라미터**여야 한다.
     #   틈 메우기(close_gap)는 작아야 좋다 - 크면 **작은 방(전실 2~4㎡)을 통째로 삼킨다**
@@ -490,15 +724,48 @@ def build(doc, rooms: list[dict], profile: dict) -> BoundaryResult:
     adj_gap = float(cfg.get("adj_gap_mm", max(close_gap, 300.0)))
     r = max(1, int(round(adj_gap / cell)))
     st = np.ones((2 * r + 1, 2 * r + 1), dtype=bool)
-    own = {rr.room_no: (lab == rr.mask_id) for rr in res.rooms}
-    dil = {no: ndimage.binary_dilation(m, structure=st) for no, m in own.items()}
 
-    names = list(own)
+    # ★인접 계산은 **각 방의 바운딩박스 안에서만** 한다 (2026-07-25 성능 수정).
+    #
+    # 예전엔 방마다 전체 격자 크기의 불린 배열(own)을 만들고, 방쌍 234²=27,378 개마다
+    # 전체 격자 AND 연산을 했다. 상자를 20m 넓히니 격자가 1,070만 칸이 되어
+    # **build 하나가 3분+** 걸렸다. 실무에서 시설 하나 적재에 10분이면 못 쓴다.
+    #
+    # 방은 격자의 일부만 차지한다. 각 방의 바운딩박스(+팽창 반경)만 잘라서 계산하면
+    # 결과는 똑같고 수십 배 빠르다. 두 방의 박스가 안 겹치면 인접일 수 없으니 건너뛴다.
+    # 방마다 (오프셋, 팽창 마스크, 원본 마스크) 를 바운딩박스 크기로만 잘라 둔다.
+    slices: dict = {}
+    for rr in res.rooms:
+        ys, xs = np.where(lab == rr.mask_id)
+        if len(ys) == 0:
+            continue
+        yy0, yy1 = max(0, ys.min() - r), min(lab.shape[0], ys.max() + 1 + r)
+        xx0, xx1 = max(0, xs.min() - r), min(lab.shape[1], xs.max() + 1 + r)
+        sub = (lab[yy0:yy1, xx0:xx1] == rr.mask_id)
+        slices[rr.room_no] = (yy0, xx0, yy1, xx1,
+                              ndimage.binary_dilation(sub, structure=st), sub)
+
+    def _overlap_and(A, B):
+        """두 방의 (팽창 A) 와 (원본 B) 가 겹영역에서 닿는가."""
+        ay0, ax0, ay1, ax1, adil, _asub = A
+        by0, bx0, by1, bx1, _bdil, bsub = B
+        oy0, ox0, oy1, ox1 = max(ay0, by0), max(ax0, bx0), min(ay1, by1), min(ax1, bx1)
+        if oy0 >= oy1 or ox0 >= ox1:
+            return False
+        a_d = adil[oy0 - ay0:oy1 - ay0, ox0 - ax0:ox1 - ax0]
+        b_s = bsub[oy0 - by0:oy1 - by0, ox0 - bx0:ox1 - bx0]
+        return bool((a_d & b_s).any())
+
+    names = list(slices)
     for i in range(len(names)):
+        A = slices[names[i]]
         for j in range(i + 1, len(names)):
-            a, b = names[i], names[j]
-            if (dil[a] & own[b]).any() or (dil[b] & own[a]).any():
-                res.adjacency.append((a, b))
+            B = slices[names[j]]
+            # 박스가 안 겹치면 인접일 수 없다. 싸게 먼저 거른다.
+            if A[2] <= B[0] or B[2] <= A[0] or A[3] <= B[1] or B[3] <= A[1]:
+                continue
+            if _overlap_and(A, B) or _overlap_and(B, A):
+                res.adjacency.append((names[i], names[j]))
 
     # ── 문으로 이어진 인접 (동선) ───────────────────────────────
     # 위의 `adjacency` 는 **벽을 맞댄** 방이다. 그런데 조문이 말하는 건 그게 아니다.
@@ -541,9 +808,18 @@ def build(doc, rooms: list[dict], profile: dict) -> BoundaryResult:
                 if key not in seen_d:
                     seen_d.add(key)
                     res.door_adjacency.append(key)   # type: ignore[arg-type]
+            else:
+                # **왜 못 이었는지 세어 둔다.** 안 세면 "문 검출률 86%" 라는 숫자만
+                # 남고 나머지 14% 가 왜 빠졌는지 영영 모른다. 목표는 100% 다.
+                #   0쪽   양옆 모두 방이 아니다(도면 바깥, 또는 경계 실패 덩어리)
+                #   1쪽   한쪽만 방이다. **경계를 못 구한 방에 붙은 문이 여기 걸린다**
+                #   같은방 양옆이 같은 방으로 읽혔다(문이 방 안에 있거나 탐침이 벽을 넘었다)
+                res.door_drop[("0쪽" if not side else
+                               "1쪽" if len(side) == 1 else "같은방")] += 1
 
         touched = {x for pr in res.door_adjacency for x in pr}
         res.door_coverage = len(touched) / len(res.rooms) if res.rooms else 0.0
+        res.door_seg_count = len(door_segs)
 
     # 좌표 → 방 조회에 쓸 것들을 남긴다 (급기, 리턴, 장비 귀속에 쓴다)
     res._lab = lab
